@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import html
 import io
 import logging
@@ -16,7 +17,6 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
-    ChatMemberUpdated,
     ErrorEvent,
     FSInputFile,
     InlineKeyboardButton,
@@ -30,7 +30,7 @@ from aiogram.types import (
 from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFont
 
-from db import Database, normalize_tg_link
+from db import Database, extract_tg_user_id_from_link, normalize_tg_link
 
 logging.basicConfig(
     level=logging.INFO,
@@ -52,12 +52,7 @@ PRIMARY_ADMIN_ID = int(
 BACKUP_ADMIN_ID = int((os.getenv("BACKUP_ADMIN_ID") or "0").strip() or "0")
 
 ENV_VIP_CHANNEL_ID = int((os.getenv("VIP_CHANNEL_ID") or os.getenv("CHANNEL_ID") or "0").strip() or "0")
-ENV_VIP_CHANNEL_URL = (os.getenv("VIP_CHANNEL_URL") or os.getenv("CHANNEL_URL") or "").strip()
-
-TG_API_ID_RAW = (os.getenv("TG_API_ID") or os.getenv("API_ID") or "").strip()
-TG_API_HASH = (os.getenv("TG_API_HASH") or os.getenv("API_HASH") or "").strip()
-WORKER_SESSION_NAME = (os.getenv("WORKER_SESSION_NAME") or os.getenv("TELETHON_SESSION") or "worker_session").strip()
-WORKER_INTERVAL_SECONDS = int((os.getenv("WORKER_INTERVAL_SECONDS") or os.getenv("CHECK_INTERVAL") or "1800").strip() or "1800")
+ENV_ADMIN_FORUM_ID = int((os.getenv("ADMIN_FORUM_ID") or "-1005772900733").strip() or "0")
 
 if not BOT_TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN в окружении / .env")
@@ -68,17 +63,14 @@ db = Database(
     backup_admin_id=BACKUP_ADMIN_ID,
 )
 
-# Ключ кэша: (profile_id, user_id, can_view, views_count)
-_WATERMARK_CACHE: dict[tuple[int, int, bool, int], bytes] = {}
+# Ключ кэша: (profile_id, user_id, can_view, views_count, pos_line, is_fav)
+_WATERMARK_CACHE: dict[tuple[int, int, bool, int, str, bool], bytes] = {}
 _WATERMARK_SEMAPHORE = asyncio.Semaphore(3)
-_TELETHON_CLIENT: object = None
 
 
 # ======================== АНТИФЛУД / ЗАЩИТА ОТ ПЕРЕГРУЗКИ ========================
 
 class AntiFloodMiddleware(BaseMiddleware):
-    """Защита от спама кликами и перегрузки CPU рендерингом карточек."""
-
     def __init__(self, rate_limit: float = 0.65, burst_limit: int = 8, ban_seconds: float = 15.0) -> None:
         self.rate_limit = rate_limit
         self.burst_limit = burst_limit
@@ -112,10 +104,8 @@ class AntiFloodMiddleware(BaseMiddleware):
         ban_exp = self._banned_until.get(uid, 0.0)
         if now < ban_exp:
             if isinstance(event, CallbackQuery):
-                try:
+                with contextlib.suppress(Exception):
                     await event.answer("Слишком частые нажатия. Подождите пару секунд.", show_alert=False)
-                except Exception:
-                    pass
             return None
 
         last = self._last_time.get(uid, 0.0)
@@ -130,10 +120,8 @@ class AntiFloodMiddleware(BaseMiddleware):
                 self._burst_count[uid] = 0
                 logger.warning("AntiFlood: временная блокировка спамера %s на %ss", uid, self.ban_seconds)
             if isinstance(event, CallbackQuery):
-                try:
+                with contextlib.suppress(Exception):
                     await event.answer()
-                except Exception:
-                    pass
             return None
 
         self._burst_count[uid] = 0
@@ -178,12 +166,25 @@ class UserHistoryFSM(StatesGroup):
     user_id = State()
 
 
+class UserActivityFSM(StatesGroup):
+    user_id = State()
+
+
 class SendCardFSM(StatesGroup):
     user_id = State()
     card_text = State()
 
 
 class CardTemplateFSM(StatesGroup):
+    text = State()
+
+
+class SendDonateFSM(StatesGroup):
+    user_id = State()
+    donate_text = State()
+
+
+class DonateTemplateFSM(StatesGroup):
     text = State()
 
 
@@ -216,15 +217,284 @@ async def safe_callback_answer(
     text: Optional[str] = None,
     show_alert: bool = False,
 ) -> None:
-    try:
+    with contextlib.suppress(TelegramBadRequest, TelegramForbiddenError, Exception):
         await callback.answer(text=text, show_alert=show_alert)
-    except (TelegramBadRequest, TelegramForbiddenError):
-        pass
-    except Exception:
-        pass
 
 
-# ======================== РЕЗОЛВ КЛИЕНТОВ (ID / @USERNAME / ПЕРЕСЫЛКА) ========================
+# ======================== ШАБЛОНЫ ДОНАТА (С ФОЛБЭКОМ НА ШАБЛОН КАРТЫ) ========================
+
+_LOCAL_DONATE_TEMPLATE: Optional[str] = None
+
+
+def get_saved_donate_template() -> Optional[str]:
+    if hasattr(db, "get_saved_donate_template"):
+        val = db.get_saved_donate_template()
+        if val:
+            return val
+    return _LOCAL_DONATE_TEMPLATE or db.get_saved_card_template()
+
+
+def set_saved_donate_template(text: str) -> None:
+    global _LOCAL_DONATE_TEMPLATE
+    _LOCAL_DONATE_TEMPLATE = text
+    if hasattr(db, "set_saved_donate_template"):
+        with contextlib.suppress(Exception):
+            db.set_saved_donate_template(text)
+
+
+# ======================== ТОПИКИ СУПЕРГРУППЫ И ЛОГИРОВАНИЕ ========================
+
+def get_admin_forum_id() -> int:
+    return db.get_admin_forum_id(ENV_ADMIN_FORUM_ID)
+
+
+def _format_topic_title(user_id: int, username: Optional[str], first_name: Optional[str]) -> str:
+    nick = f"@{username}" if username else (first_name or "Клиент")
+    return f"{nick} | {user_id}"[:120]
+
+
+def _build_topic_header_keyboard(user_id: int, is_closed: bool = False) -> InlineKeyboardMarkup:
+    has_full = db.has_full_access(user_id)
+    access_row = (
+        [InlineKeyboardButton(text="⛔ Снять доступ", callback_data=f"adm_revoke:{user_id}")]
+        if has_full
+        else [
+            InlineKeyboardButton(text="💳 Отправить карту", callback_data=f"adm_card:{user_id}"),
+            InlineKeyboardButton(text="✅ Полный доступ", callback_data=f"adm_grant:{user_id}"),
+        ]
+    )
+    topic_btn = (
+        InlineKeyboardButton(text="🔓 Открыть топик", callback_data=f"adm_topic_open:{user_id}")
+        if is_closed
+        else InlineKeyboardButton(text="🔒 Закрыть топик", callback_data=f"adm_topic_close:{user_id}")
+    )
+    rows: list[list[InlineKeyboardButton]] = [access_row]
+    if has_full:
+        rows.append([
+            InlineKeyboardButton(text="🎁 Донат", callback_data=f"adm_donate:{user_id}"),
+            InlineKeyboardButton(text="🕵️‍♂️ История ников", callback_data=f"adm_hist:{user_id}"),
+        ])
+    else:
+        rows.append([
+            InlineKeyboardButton(text="🎁 Донат", callback_data=f"adm_donate:{user_id}"),
+            InlineKeyboardButton(text="⛔ Снять доступ", callback_data=f"adm_revoke:{user_id}"),
+        ])
+        rows.append([
+            InlineKeyboardButton(text="🕵️‍♂️ История ников", callback_data=f"adm_hist:{user_id}"),
+        ])
+    rows.append([
+        InlineKeyboardButton(text="📜 Журнал действий", callback_data=f"adm_act:{user_id}"),
+        topic_btn,
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def sync_user_topic_title_if_changed(
+    bot: Bot,
+    user_id: int,
+    username: Optional[str],
+    first_name: Optional[str],
+) -> None:
+    forum_id = get_admin_forum_id()
+    if not forum_id:
+        return
+    thread_id = db.get_user_topic(user_id=user_id, forum_id=forum_id)
+    if not thread_id:
+        return
+    with contextlib.suppress(Exception):
+        await bot.edit_forum_topic(
+            chat_id=forum_id,
+            message_thread_id=thread_id,
+            name=_format_topic_title(user_id=user_id, username=username, first_name=first_name),
+        )
+
+
+async def get_or_create_user_topic_thread(
+    bot: Bot,
+    user_id: int,
+    username: Optional[str] = None,
+    first_name: Optional[str] = None,
+) -> Optional[tuple[int, int]]:
+    forum_id = get_admin_forum_id()
+    if not forum_id:
+        return None
+
+    existing_thread = db.get_user_topic(user_id=user_id, forum_id=forum_id)
+    if existing_thread:
+        return forum_id, existing_thread
+
+    if not username and not first_name:
+        uinfo = db.get_user_info(user_id)
+        if uinfo:
+            username = uinfo.get("username")
+            first_name = uinfo.get("first_name")
+
+    topic_title = _format_topic_title(user_id=user_id, username=username, first_name=first_name)
+    try:
+        topic = await bot.create_forum_topic(chat_id=forum_id, name=topic_title)
+        thread_id = int(topic.message_thread_id)
+        db.set_user_topic(user_id=user_id, forum_id=forum_id, thread_id=thread_id)
+
+        nick_line = f"@{username}" if username else "без юзернейма"
+        vip_status = "⭐️ VIP / Полный доступ" if db.has_full_access(user_id) else "🔒 Без VIP"
+        await bot.send_message(
+            chat_id=forum_id,
+            message_thread_id=thread_id,
+            text=(
+                f"📌 <b>Карточка клиента</b> | ID: <code>{user_id}</code> | "
+                f"Имя: <b>{html.escape(first_name or '—')}</b> | {html.escape(nick_line)} | <b>{vip_status}</b>\n"
+                f"<i>Сообщение в этот топик уйдёт клиенту в бот.</i>"
+            ),
+            parse_mode="HTML",
+            reply_markup=_build_topic_header_keyboard(user_id=user_id, is_closed=False),
+        )
+        return forum_id, thread_id
+    except Exception as exc:
+        logger.warning("Не удалось создать топик в форуме %s для %s: %s", forum_id, user_id, exc)
+        return None
+
+
+async def send_to_user_topic(
+    bot: Bot,
+    user_id: int,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    photo_file_id: Optional[str] = None,
+    document_file_id: Optional[str] = None,
+    username: Optional[str] = None,
+    first_name: Optional[str] = None,
+) -> bool:
+    target = await get_or_create_user_topic_thread(
+        bot=bot,
+        user_id=user_id,
+        username=username,
+        first_name=first_name,
+    )
+    if not target:
+        return False
+
+    forum_id, thread_id = target
+
+    for attempt in range(2):
+        try:
+            if photo_file_id:
+                await bot.send_photo(
+                    chat_id=forum_id,
+                    message_thread_id=thread_id,
+                    photo=photo_file_id,
+                    caption=text,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                )
+            elif document_file_id:
+                await bot.send_document(
+                    chat_id=forum_id,
+                    message_thread_id=thread_id,
+                    document=document_file_id,
+                    caption=text,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                )
+            else:
+                await bot.send_message(
+                    chat_id=forum_id,
+                    message_thread_id=thread_id,
+                    text=text,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                )
+            return True
+        except TelegramBadRequest as exc:
+            msg = str(exc).lower()
+            if attempt == 0 and ("thread not found" in msg or "topic_deleted" in msg or "topic_closed" in msg):
+                if "topic_closed" in msg:
+                    with contextlib.suppress(Exception):
+                        await bot.reopen_forum_topic(chat_id=forum_id, message_thread_id=thread_id)
+                        continue
+                db.delete_user_topic(user_id)
+                recreated = await get_or_create_user_topic_thread(
+                    bot=bot,
+                    user_id=user_id,
+                    username=username,
+                    first_name=first_name,
+                )
+                if not recreated:
+                    return False
+                forum_id, thread_id = recreated
+                continue
+            logger.warning("Ошибка отправки в топик %s/%s: %s", forum_id, thread_id, exc)
+            return False
+        except Exception as exc:
+            logger.warning("Ошибка отправки в топик %s/%s: %s", forum_id, thread_id, exc)
+            return False
+    return False
+
+
+async def log_client_activity(
+    bot: Bot,
+    user_id: int,
+    action_text: str,
+    username: Optional[str] = None,
+    first_name: Optional[str] = None,
+) -> None:
+    if db.is_any_admin(user_id):
+        return
+    plain_action = re.sub(r"<[^>]+>", "", action_text or "").strip()
+    db.log_activity(user_id=user_id, action=plain_action)
+
+    line = f"🧭 {action_text}"
+    sent_to_topic = await send_to_user_topic(
+        bot=bot,
+        user_id=user_id,
+        text=line,
+        username=username,
+        first_name=first_name,
+    )
+    if not sent_to_topic and not get_admin_forum_id():
+        for admin_id in get_notified_admin_ids():
+            if admin_id == user_id:
+                continue
+            with contextlib.suppress(Exception):
+                await bot.send_message(
+                    chat_id=admin_id,
+                    text=f"{line} (<code>{user_id}</code>)",
+                    parse_mode="HTML",
+                )
+
+
+# ======================== СЖАТИЕ И СОХРАНЕНИЕ ФОТО В БД ========================
+
+def _compress_source_photo_sync(raw_bytes: bytes) -> bytes:
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        rgb = img.convert("RGB")
+        if rgb.width > 1080:
+            ratio = 1080.0 / float(rgb.width)
+            rgb = rgb.resize((1080, max(1, int(rgb.height * ratio))), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        rgb.save(out, format="JPEG", quality=88, optimize=True)
+        return out.getvalue()
+
+
+async def download_and_compress_tg_photo(bot: Bot, file_id: str) -> Optional[bytes]:
+    try:
+        tg_file = await bot.get_file(file_id)
+        buf = io.BytesIO()
+        await bot.download_file(tg_file.file_path, destination=buf)
+        return await asyncio.to_thread(_compress_source_photo_sync, buf.getvalue())
+    except Exception as exc:
+        logger.warning("Не удалось скачать/сжать фото %s: %s", file_id, exc)
+        return None
+
+
+def _build_photo_input_from_profile(profile: dict) -> str | BufferedInputFile:
+    pid = int(profile["id"])
+    raw_bytes = db.get_profile_photo_bytes(pid)
+    if raw_bytes:
+        return BufferedInputFile(raw_bytes, filename=f"profile_{pid}.jpg")
+    return profile["photo_file_id"]
+
+
+# ======================== РЕЗОЛВ КЛИЕНТОВ И АНКЕТ ========================
 
 def _extract_username_token(raw: str) -> Optional[str]:
     val = (raw or "").strip()
@@ -238,6 +508,19 @@ def _extract_username_token(raw: str) -> Optional[str]:
     if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", val):
         return val
     return None
+
+
+def _is_valid_profile_contact_input(raw: str) -> bool:
+    val = (raw or "").strip()
+    if not val:
+        return False
+    if val.isdigit():
+        return True
+    if val.startswith("tg://user?id="):
+        return extract_tg_user_id_from_link(val) is not None
+    if val.startswith(("https://t.me/", "http://t.me/", "t.me/", "@")):
+        return len(normalize_tg_link(val)) >= 12
+    return _extract_username_token(val) is not None
 
 
 async def resolve_user_identifier(
@@ -264,81 +547,114 @@ async def resolve_user_identifier(
     if db_uid:
         return db_uid, uname, None
 
-    try:
+    with contextlib.suppress(Exception):
         chat = await bot.get_chat(f"@{uname}")
         if getattr(chat, "id", None):
             return int(chat.id), getattr(chat, "username", None) or uname, getattr(chat, "first_name", None)
-    except Exception:
-        pass
-
-    if _TELETHON_CLIENT is not None:
-        try:
-            entity = await _TELETHON_CLIENT.get_entity(uname)  # type: ignore[attr-defined]
-            if getattr(entity, "id", None):
-                return (
-                    int(entity.id),
-                    getattr(entity, "username", None) or uname,
-                    getattr(entity, "first_name", None),
-                )
-        except Exception:
-            pass
 
     return None, uname, None
 
 
+async def resolve_profile_contact_url(bot: Bot, profile: dict) -> str:
+    pid = int(profile["id"])
+    raw_link = (profile.get("tg_link") or "").strip()
+    tg_uid = profile.get("tg_user_id") or extract_tg_user_id_from_link(raw_link)
+
+    if tg_uid:
+        uid_int = int(tg_uid)
+        with contextlib.suppress(Exception):
+            chat = await bot.get_chat(uid_int)
+            fresh_username = (getattr(chat, "username", None) or "").strip()
+            if fresh_username:
+                fresh_url = f"https://t.me/{fresh_username}"
+                if fresh_url != raw_link:
+                    db.update_profile(pid, tg_link=fresh_url, tg_user_id=uid_int)
+                return fresh_url
+        return f"tg://user?id={uid_int}"
+
+    return normalize_tg_link(raw_link)
+
+
 # ======================== ФОРМАТИРОВАНИЕ РЕКВИЗИТОВ ДЛЯ КОПИРОВАНИЯ ========================
+
+def _is_payment_card_message(text: str) -> bool:
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    # 13-19 цифр подряд или сгруппированных по 4 цифры
+    digits_only = re.sub(r"[\s\-]+", "", raw)
+    if re.search(r"\d{13,19}", digits_only):
+        return True
+    if re.search(r"\b(?:\d[\s\-]?){13,19}\b", raw):
+        return True
+    lower = raw.lower()
+    keywords = ("карт", "реквизит", "iban", "моно", "mono", "приват", "оплат", "перевод")
+    return any(k in lower for k in keywords)
+
 
 def format_copyable_card_text(raw_text: str) -> str:
     text = (raw_text or "").strip()
     if not text:
         return ""
-    if "<code>" in text or "<pre>" in text:
-        return text
-
-    escaped = html.escape(text)
+    plain = re.sub(r"<[^>]+>", "", text).strip()
     lines: list[str] = []
-    for line in escaped.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            lines.append("")
+    for line in plain.splitlines():
+        s = line.strip()
+        if not s:
             continue
-
-        new_line, count = re.subn(
-            r"(?<!\d)(\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4})(?!\d)",
-            lambda m: f"<code>{m.group(1)}</code>",
-            line,
-        )
-        if count > 0:
-            lines.append(new_line)
-            continue
-
-        new_line, count = re.subn(
-            r"\b([A-Z]{2}\d{2}[A-Z0-9]{11,30})\b",
-            lambda m: f"<code>{m.group(1)}</code>",
-            line,
-        )
-        if count > 0:
-            lines.append(new_line)
-            continue
-
-        new_line, count = re.subn(
-            r"(?<!\d)(\+?\d[\d\s()-]{9,18}\d)(?!\d)",
-            lambda m: f"<code>{m.group(1)}</code>",
-            line,
-        )
-        if count > 0:
-            lines.append(new_line)
-            continue
-
-        lines.append(line)
-
+        compact = re.sub(r"[\s\-]+", "", s)
+        if re.fullmatch(r"\d{13,19}", compact):
+            lines.append(f"<code>{html.escape(s)}</code>")
+        else:
+            lines.append(html.escape(s))
+    if not lines:
+        return f"<code>{html.escape(plain)}</code>"
+    if not any("<code>" in x for x in lines) and len(lines) == 1:
+        return f"<code>{html.escape(plain)}</code>"
     return "\n".join(lines)
 
 
-# ======================== ПРОВЕРКА УЧАСТИЯ В VIP-КАНАЛЕ ========================
+def _build_card_admin_keyboard(user_id: int, payment_msg_id: Optional[int] = None) -> InlineKeyboardMarkup:
+    del_cb = f"adm_del_card:{user_id}:{payment_msg_id}" if payment_msg_id else f"adm_del_card:{user_id}"
+    rows: list[list[InlineKeyboardButton]] = []
+    if not db.has_full_access(user_id):
+        rows.append([InlineKeyboardButton(text="✅ Полный доступ", callback_data=f"adm_grant:{user_id}")])
+    rows.append([InlineKeyboardButton(text="🗑 Удалить сообщение у клиента", callback_data=del_cb)])
+    rows.append([InlineKeyboardButton(text="💬 Написать", callback_data=f"adm_reply:{user_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# ======================== ПРОВЕРКА ДОСТУПА И КЛАВИАТУРЫ КЛИЕНТА ========================
 
 def get_vip_channel_id() -> int:
     return db.get_vip_channel_id(ENV_VIP_CHANNEL_ID)
+
+
+def get_no_access_reply_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(text="💳 Купить доступ"),
+                KeyboardButton(text="✉️ Связь с админом"),
+            ]
+        ],
+        resize_keyboard=True,
+    )
+
+
+def get_no_access_inline_keyboard(start_arg: str = "") -> InlineKeyboardMarkup:
+    check_payload = f"vip_check:{start_arg}" if start_arg else "vip_check:"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="💳 Купить доступ", callback_data="buy_contact:full"),
+                InlineKeyboardButton(text="✉️ Связь с админом", callback_data="msg_admin:support"),
+            ],
+            [
+                InlineKeyboardButton(text="🔄 Проверить доступ", callback_data=check_payload),
+            ],
+        ]
+    )
 
 
 async def is_user_in_vip_channel(bot: Bot, user_id: int) -> bool:
@@ -349,7 +665,7 @@ async def is_user_in_vip_channel(bot: Bot, user_id: int) -> bool:
 
     channel_id = get_vip_channel_id()
     if not channel_id:
-        return False
+        return True
     try:
         member = await bot.get_chat_member(chat_id=channel_id, user_id=user_id)
         status = str(getattr(member, "status", ""))
@@ -360,31 +676,6 @@ async def is_user_in_vip_channel(bot: Bot, user_id: int) -> bool:
         return False
     except Exception:
         return False
-
-
-async def get_vip_invite_url(bot: Bot) -> str:
-    saved_url = db.get_vip_channel_url(ENV_VIP_CHANNEL_URL)
-    if saved_url:
-        return saved_url
-    channel_id = get_vip_channel_id()
-    if not channel_id:
-        return ""
-    try:
-        chat = await bot.get_chat(channel_id)
-        if getattr(chat, "username", None):
-            url = f"https://t.me/{chat.username}"
-            db.set_vip_channel_url(url)
-            return url
-        if getattr(chat, "invite_link", None):
-            db.set_vip_channel_url(chat.invite_link)
-            return chat.invite_link
-        link_obj = await bot.create_chat_invite_link(chat_id=channel_id, name="SMK Contact Gate")
-        if link_obj and link_obj.invite_link:
-            db.set_vip_channel_url(link_obj.invite_link)
-            return link_obj.invite_link
-    except Exception:
-        pass
-    return ""
 
 
 async def ensure_vip_access_or_deny(
@@ -398,43 +689,33 @@ async def ensure_vip_access_or_deny(
     if await is_user_in_vip_channel(bot=bot, user_id=user.id):
         return True
 
+    channel_id = get_vip_channel_id()
+    if not channel_id:
+        return True
+
     if isinstance(event, CallbackQuery):
-        await safe_callback_answer(event, "Доступ только для участников VIP-канала", show_alert=True)
+        await safe_callback_answer(event, "Доступ закрыт", show_alert=True)
 
     await clear_user_ephemeral_messages(bot=bot, user_id=user.id, clear_catalog=True)
-
-    channel_id = get_vip_channel_id()
-    invite_url = await get_vip_invite_url(bot)
-
-    rows: list[list[InlineKeyboardButton]] = []
-    if invite_url:
-        rows.append([InlineKeyboardButton(text="🔒 Вступить в VIP-канал", url=invite_url)])
-    check_payload = f"vip_check:{start_arg}" if start_arg else "vip_check:"
-    rows.append([InlineKeyboardButton(text="🔄 Я вступил, проверить доступ", callback_data=check_payload)])
-
-    if not channel_id:
-        text = (
-            "⛔ <b>Доступ к боту закрыт.</b>\n\n"
-            "Бот находится в режиме настройки VIP-канала. Попробуйте позже."
+    with contextlib.suppress(Exception):
+        await bot.send_message(
+            chat_id=user.id,
+            text="🔒 <b>Доступ закрыт.</b> Выберите действие ниже:",
+            parse_mode="HTML",
+            reply_markup=get_no_access_reply_keyboard(),
+            protect_content=True,
         )
-    else:
-        text = (
-            "⛔ <b>Доступ закрыт</b>\n\n"
-            "Этот бот работает только для участников закрытого VIP-канала.\n"
-            "Если вы не состоите в канале, просмотр анкет недоступен."
-        )
-
     await send_single_system_message(
         bot=bot,
         user_id=user.id,
-        text=text,
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        text="⛔ <b>Доступ закрыт.</b> Оформите доступ или напишите администратору.",
+        reply_markup=get_no_access_inline_keyboard(start_arg=start_arg),
         protect_content=True,
     )
     return False
 
 
-# ======================== РЕНДЕР ЗАЩИЩЁННОЙ КАРТОЧКИ (ФОТО + ТЕКСТ В КАРТИНКЕ + ВОТЕРМАРКИ) ========================
+# ======================== РЕНДЕР ЗАЩИЩЁННОЙ КАРТОЧКИ ========================
 
 def _load_font(size: int) -> ImageFont.ImageFont:
     candidates = [
@@ -445,10 +726,8 @@ def _load_font(size: int) -> ImageFont.ImageFont:
     ]
     for path in candidates:
         if os.path.exists(path):
-            try:
+            with contextlib.suppress(Exception):
                 return ImageFont.truetype(path, size=size)
-            except Exception:
-                pass
     return ImageFont.load_default()
 
 
@@ -478,7 +757,6 @@ def render_protected_profile_card(
     with Image.open(io.BytesIO(image_bytes)) as raw_img:
         photo = raw_img.convert("RGBA")
 
-    # Приводим ширину карточки к стандарту 720..1080 px, чтобы текст всегда читался чётко
     target_w = max(720, min(1080, photo.width))
     if photo.width != target_w:
         ratio = target_w / float(photo.width)
@@ -488,7 +766,6 @@ def render_protected_profile_card(
     footer_h = max(205, int(w * 0.27))
     total_h = photo_h + footer_h
 
-    # Единый холст: сверху фото, снизу тёмная плашка со всей информацией
     canvas = Image.new("RGBA", (w, total_h), (18, 20, 26, 255))
     canvas.paste(photo, (0, 0))
 
@@ -506,6 +783,7 @@ def render_protected_profile_card(
     title_fit = _truncate_text_to_width(draw, title_line, font_title, max_text_w)
     city_fit = _truncate_text_to_width(draw, city_line, font_city, max_text_w)
     status_fit = _truncate_text_to_width(draw, status_line, font_status, max_text_w)
+    views_fit = _truncate_text_to_width(draw, views_line, font_views, max_text_w)
 
     y_cursor = photo_h + max(18, int(footer_h * 0.10))
     draw.text((pad_x, y_cursor), title_fit, font=font_title, fill=(255, 255, 255, 255))
@@ -518,9 +796,8 @@ def render_protected_profile_card(
     draw.text((pad_x, y_cursor), status_fit, font=font_status, fill=status_color)
 
     y_cursor += max(34, int(footer_h * 0.21))
-    draw.text((pad_x, y_cursor), views_line, font=font_views, fill=(140, 149, 166, 255))
+    draw.text((pad_x, y_cursor), views_fit, font=font_views, fill=(140, 149, 166, 255))
 
-    # Полупрозрачная персональная вотермарка поверх всего холста (и фото, и текстового блока)
     overlay = Image.new("RGBA", (w, total_h), (0, 0, 0, 0))
     w_draw = ImageDraw.Draw(overlay)
     wm_font = _load_font(max(13, min(w, total_h) // 44))
@@ -562,30 +839,44 @@ async def build_watermarked_input_file(
     user_id: int,
     can_view: bool,
     views_count: int,
+    pos_line: str = "",
+    is_fav: bool = False,
 ) -> BufferedInputFile:
     profile_id = int(profile["id"])
-    cache_key = (profile_id, user_id, can_view, views_count)
+    cache_key = (profile_id, user_id, can_view, views_count, pos_line, is_fav)
     if cache_key not in _WATERMARK_CACHE:
         async with _WATERMARK_SEMAPHORE:
             if cache_key not in _WATERMARK_CACHE:
-                tg_file = await bot.get_file(file_id)
-                buf = io.BytesIO()
-                await bot.download_file(tg_file.file_path, destination=buf)
+                raw_source: Optional[bytes] = None
+                try:
+                    tg_file = await bot.get_file(file_id)
+                    buf = io.BytesIO()
+                    await bot.download_file(tg_file.file_path, destination=buf)
+                    raw_source = buf.getvalue()
+                    if not profile.get("has_photo_blob"):
+                        compressed = await asyncio.to_thread(_compress_source_photo_sync, raw_source)
+                        db.update_profile(profile_id, photo_bytes=compressed)
+                except Exception as exc:
+                    logger.info("file_id для анкеты #%s недоступен (%s), читаем фото из БД...", profile_id, exc)
+                    raw_source = db.get_profile_photo_bytes(profile_id)
+                    if not raw_source:
+                        raise
 
                 name = str(profile.get("name") or "—")
                 city = str(profile.get("city") or "—")
-                title_line = f"Анкета #{profile_id} — {name}"
+                fav_mark = " ★" if is_fav else ""
+                title_line = f"Анкета #{profile_id} — {name}{fav_mark}"
                 city_line = f"Город: {city}"
                 status_line = (
                     "Контакт открыт — нажмите «Написать девушке» ниже"
                     if can_view
                     else "Контакт закрыт — купите контакт или полный доступ"
                 )
-                views_line = f"Просмотров: {views_count}"
+                views_line = f"Просмотров: {views_count}" + (f"  |  {pos_line}" if pos_line else "")
 
                 rendered = await asyncio.to_thread(
                     render_protected_profile_card,
-                    buf.getvalue(),
+                    raw_source,
                     f"ID {user_id}",
                     title_line,
                     city_line,
@@ -619,10 +910,8 @@ async def safe_delete_msg(bot: Bot, chat_id: int, msg_id: Optional[int]) -> bool
 
 
 async def delete_user_message_silently(message: Message) -> None:
-    try:
+    with contextlib.suppress(Exception):
         await message.delete()
-    except Exception:
-        pass
 
 
 async def delete_previous_system_message(bot: Bot, user_id: int) -> bool:
@@ -643,6 +932,13 @@ async def delete_payment_message_for_user(bot: Bot, user_id: int) -> bool:
     pay_msg_id = db.get_last_payment_msg_id(user_id)
     deleted = await safe_delete_msg(bot, chat_id=user_id, msg_id=pay_msg_id)
     db.set_last_payment_msg_id(user_id, None)
+    return deleted
+
+
+async def delete_payment_message_by_id(bot: Bot, user_id: int, message_id: int) -> bool:
+    deleted = await safe_delete_msg(bot, chat_id=user_id, msg_id=message_id)
+    if db.get_last_payment_msg_id(user_id) == message_id:
+        db.set_last_payment_msg_id(user_id, None)
     return deleted
 
 
@@ -693,20 +989,29 @@ def get_main_reply_keyboard(user_id: int) -> ReplyKeyboardMarkup:
                 [KeyboardButton(text="➕ Добавить анкету"), KeyboardButton(text="✏️ Редактировать анкету")],
                 [KeyboardButton(text="🗑 Удалить анкету"), KeyboardButton(text="📣 Рассылка")],
                 [KeyboardButton(text="💳 Отправить карту"), KeyboardButton(text="⚙️ Шаблон карты")],
+                [KeyboardButton(text="🎁 Донат"), KeyboardButton(text="⚙️ Шаблон доната")],
                 [KeyboardButton(text="➕ Добавить клиента"), KeyboardButton(text="✅ Выдать полный доступ")],
                 [KeyboardButton(text="⛔ Снять полный доступ"), KeyboardButton(text="🔓 Открыть 1 анкету")],
                 [KeyboardButton(text="🔒 Закрыть 1 анкету"), KeyboardButton(text="👥 Пользователи")],
-                [KeyboardButton(text="🕵️‍♂️ История ников"), KeyboardButton(text="📊 Статус")],
-                [KeyboardButton(text="💾 Бэкап БД"), KeyboardButton(text="🔄 Перехват прав")],
-                [KeyboardButton(text="🔙 Вернуть права")],
+                [KeyboardButton(text="🕵️‍♂️ История ников"), KeyboardButton(text="📜 Журнал действий")],
+                [KeyboardButton(text="🛠 Аудит анкет"), KeyboardButton(text="📊 Статус")],
+                [KeyboardButton(text="💾 Бэкап БД"), KeyboardButton(text="📦 Бэкап фото в БД")],
+                [KeyboardButton(text="🔄 Перехват прав"), KeyboardButton(text="🔙 Вернуть права")],
             ],
             resize_keyboard=True,
         )
 
+    bottom_left_btn = (
+        KeyboardButton(text="🎁 Донат")
+        if db.has_full_access(user_id)
+        else KeyboardButton(text="⭐️ Купить полный доступ")
+    )
+
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="📋 Каталог"), KeyboardButton(text="🔎 Поиск по номеру")],
-            [KeyboardButton(text="⭐️ Купить полный доступ"), KeyboardButton(text="✉️ Написать админу")],
+            [KeyboardButton(text="📋 Каталог"), KeyboardButton(text="🏙 Город")],
+            [KeyboardButton(text="⭐️ Избранное"), KeyboardButton(text="🔎 Поиск по номеру")],
+            [bottom_left_btn, KeyboardButton(text="✉️ Написать админу")],
         ],
         resize_keyboard=True,
     )
@@ -724,6 +1029,15 @@ def get_card_input_keyboard() -> ReplyKeyboardMarkup:
     rows: list[list[KeyboardButton]] = []
     if saved:
         rows.append([KeyboardButton(text="📋 Отправить сохранённую карту")])
+    rows.append([KeyboardButton(text="❌ Отмена")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+
+def get_donate_input_keyboard() -> ReplyKeyboardMarkup:
+    saved = get_saved_donate_template()
+    rows: list[list[KeyboardButton]] = []
+    if saved:
+        rows.append([KeyboardButton(text="🎁 Отправить сохранённый донат")])
     rows.append([KeyboardButton(text="❌ Отмена")])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
@@ -764,7 +1078,7 @@ def build_edit_fields_keyboard(profile_id: int) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="🖼 Заменить фото", callback_data=f"edit_field:{profile_id}:photo"),
-                InlineKeyboardButton(text="🔗 Изменить ТГ ссылку", callback_data=f"edit_field:{profile_id}:tg_link"),
+                InlineKeyboardButton(text="🔗 Изменить ТГ / ID", callback_data=f"edit_field:{profile_id}:tg_link"),
             ],
             [
                 InlineKeyboardButton(text="👤 Изменить имя", callback_data=f"edit_field:{profile_id}:name"),
@@ -791,6 +1105,7 @@ def build_stats_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="📅 Активность 24ч / 7д", callback_data="stats:activity"),
+                InlineKeyboardButton(text="🛠 Аудит анкет", callback_data="stats:audit"),
             ],
         ]
     )
@@ -799,11 +1114,14 @@ def build_stats_keyboard() -> InlineKeyboardMarkup:
 def format_profile_card_for_admin(profile: dict) -> str:
     pid = int(profile["id"])
     views_info = db.get_profile_views_summary(pid)
+    uid_line = f"\n🆔 Telegram ID: <code>{profile['tg_user_id']}</code>" if profile.get("tg_user_id") else ""
+    blob_tag = "✅ в БД" if profile.get("has_photo_blob") else "⚠️ только file_id"
     return (
         f"🛠 <b>Анкета #{pid}</b>\n"
         f"👤 Имя: <b>{profile.get('name') or '—'}</b>\n"
         f"📍 Город: <b>{profile.get('city') or '—'}</b>\n"
-        f"🔗 ТГ: <code>{profile.get('tg_link') or '—'}</code>\n"
+        f"🔗 ТГ: <code>{profile.get('tg_link') or '—'}</code>{uid_line}\n"
+        f"🖼 Фото: <b>{blob_tag}</b>\n"
         f"👁 Просмотров: <b>{views_info['total_views']}</b> (уникальных: <b>{views_info['unique_users']}</b>)\n\n"
         f"Выберите действие:"
     )
@@ -821,35 +1139,52 @@ def get_notified_admin_ids() -> list[int]:
     return ids
 
 
-# ======================== КАРТОЧКА АНКЕТЫ ДЛЯ ПОЛЬЗОВАТЕЛЯ ========================
+# ======================== КАРТОЧКА АНКЕТЫ, ИЗБРАННОЕ И ФИЛЬТР ПО ГОРОДУ ========================
 
-def build_profile_keyboard(profile: dict, user_id: int) -> InlineKeyboardMarkup:
+async def build_profile_keyboard(
+    bot: Bot,
+    profile: dict,
+    user_id: int,
+    is_fav: bool = False,
+    filter_city: Optional[str] = None,
+) -> InlineKeyboardMarkup:
     pid = int(profile["id"])
     can_view = db.can_view_contact(user_id=user_id, profile_id=pid)
-    tg_url = normalize_tg_link(profile.get("tg_link") or "")
 
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(text="⬅️ Назад", callback_data=f"nav:prev:{pid}"),
             InlineKeyboardButton(text="🔎 Поиск", callback_data="search:prompt"),
             InlineKeyboardButton(text="Вперёд ➡️", callback_data=f"nav:next:{pid}"),
-        ]
+        ],
+        [
+            InlineKeyboardButton(
+                text="⭐️ В избранном" if is_fav else "☆ В избранное",
+                callback_data=f"fav:toggle:{pid}",
+            ),
+            InlineKeyboardButton(
+                text=f"🏙 {filter_city} (сброс)" if filter_city else "🏙 Город",
+                callback_data="city:reset" if filter_city else "city:menu",
+            ),
+        ],
     ]
 
-    if can_view and tg_url:
-        rows.append([
-            InlineKeyboardButton(
-                text="📩 Написать девушке",
-                url=tg_url,
-            )
-        ])
-    elif can_view and not tg_url:
-        rows.append([
-            InlineKeyboardButton(
-                text="⚠️ Ссылка не указана — написать админу",
-                callback_data=f"msg_admin:profile:{pid}",
-            )
-        ])
+    if can_view:
+        tg_url = await resolve_profile_contact_url(bot=bot, profile=profile)
+        if tg_url:
+            rows.append([
+                InlineKeyboardButton(
+                    text="📩 Написать девушке",
+                    url=tg_url,
+                )
+            ])
+        else:
+            rows.append([
+                InlineKeyboardButton(
+                    text="⚠️ Ссылка не указана — написать админу",
+                    callback_data=f"msg_admin:profile:{pid}",
+                )
+            ])
     else:
         rows.append([
             InlineKeyboardButton(
@@ -857,12 +1192,13 @@ def build_profile_keyboard(profile: dict, user_id: int) -> InlineKeyboardMarkup:
                 callback_data=f"buy_contact:one:{pid}",
             )
         ])
-        rows.append([
-            InlineKeyboardButton(
-                text="⭐️ Полный доступ ко всем",
-                callback_data=f"buy_contact:full:{pid}",
-            )
-        ])
+        if not db.has_full_access(user_id):
+            rows.append([
+                InlineKeyboardButton(
+                    text="⭐️ Полный доступ ко всем",
+                    callback_data=f"buy_contact:full:{pid}",
+                )
+            ])
 
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -874,9 +1210,33 @@ async def send_card_to_user(bot: Bot, user_id: int, card_text: str) -> int:
     sent = await bot.send_message(
         chat_id=user_id,
         text=(
-            f"💳 <b>Реквизиты для оплаты</b> <i>(нажмите на номер карты, чтобы скопировать)</i>:\n\n"
+            f"💳 Реквизиты для оплаты:\n\n"
             f"{copyable_block}\n\n"
-            f"<i>После перевода нажмите «📎 Прислать чек / скриншот» или сразу отправьте фото/PDF чека в этот чат.</i>"
+            f"После перевода нажмите «Прислать чек / скриншот» или сразу отправьте фото/PDF чека в этот чат."
+        ),
+        parse_mode="HTML",
+        protect_content=True,
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📎 Прислать чек / скриншот", callback_data="send_receipt:start")],
+                [InlineKeyboardButton(text="✅ Я оплатил", callback_data="pay_done_notify")],
+            ]
+        ),
+    )
+    db.set_last_payment_msg_id(user_id, sent.message_id)
+    return sent.message_id
+
+
+async def send_donate_to_user(bot: Bot, user_id: int, donate_text: str) -> int:
+    await delete_payment_message_for_user(bot, user_id)
+    await delete_previous_system_message(bot, user_id)
+    copyable_block = format_copyable_card_text(donate_text)
+    sent = await bot.send_message(
+        chat_id=user_id,
+        text=(
+            f"🎁 Реквизиты для доната:\n\n"
+            f"{copyable_block}\n\n"
+            f"После перевода можете прикрепить чек или нажать «Я оплатил»."
         ),
         parse_mode="HTML",
         protect_content=True,
@@ -924,33 +1284,64 @@ async def send_or_edit_profile(
     views_count = db.log_view(user_id=user_id, profile_id=profile_id)
     db.set_last_viewed_profile_id(user_id, profile_id)
     can_view = db.can_view_contact(user_id=user_id, profile_id=profile_id)
-    kb = build_profile_keyboard(profile, user_id=user_id)
-
-    # Весь текст вшит в картинку; caption=None, чтобы при скриншоте замазывалось 100% информации
-    photo_file = await build_watermarked_input_file(
+    filter_city = db.get_user_filter_city(user_id)
+    pos_idx, pos_total = db.get_profile_position(profile_id=profile_id, city=filter_city)
+    pos_line = f"{pos_idx} из {pos_total}" if pos_idx > 0 and pos_total > 0 else ""
+    is_fav = db.is_favorite(user_id=user_id, profile_id=profile_id)
+    kb = await build_profile_keyboard(
         bot=bot,
-        file_id=profile["photo_file_id"],
         profile=profile,
         user_id=user_id,
-        can_view=can_view,
-        views_count=views_count,
+        is_fav=is_fav,
+        filter_city=filter_city,
     )
 
+    uinfo = db.get_user_info(user_id) or {}
+    city_tag = f" [{filter_city}]" if filter_city else ""
+    await log_client_activity(
+        bot=bot,
+        user_id=user_id,
+        action_text=(
+            f"👁 Анкета <b>#{profile_id}</b> "
+            f"({html.escape(str(profile.get('name') or '—'))}, {html.escape(str(profile.get('city') or '—'))}{html.escape(city_tag)}) "
+            f"#{views_count} | {'🔓' if can_view else '🔒'}"
+        ),
+        username=uinfo.get("username"),
+        first_name=uinfo.get("first_name"),
+    )
+
+    try:
+        photo_file = await build_watermarked_input_file(
+            bot=bot,
+            file_id=profile["photo_file_id"],
+            profile=profile,
+            user_id=user_id,
+            can_view=can_view,
+            views_count=views_count,
+            pos_line=pos_line,
+            is_fav=is_fav,
+        )
+    except Exception:
+        err_txt = f"⚠️ Фото анкеты <b>#{profile_id}</b> недоступно. Админу нужно заменить фото в анкете."
+        if isinstance(target, CallbackQuery):
+            await safe_callback_answer(target, "Фото анкеты недоступно, обратитесь к админу", show_alert=True)
+        else:
+            await send_single_system_message(bot, user_id, err_txt, reply_markup=get_main_reply_keyboard(user_id))
+        return
+
     if isinstance(target, CallbackQuery) and edit_existing and target.message and target.message.photo:
-        try:
+        with contextlib.suppress(Exception):
             await target.message.edit_media(
                 media=InputMediaPhoto(media=photo_file, caption=None),
                 reply_markup=kb,
             )
             db.set_last_catalog_msg_id(user_id, target.message.message_id)
             return
-        except Exception:
-            pass
 
     if replace_previous:
         await delete_previous_catalog_message(bot, user_id=user_id)
 
-    try:
+    with contextlib.suppress(TelegramForbiddenError, TelegramBadRequest):
         sent = await bot.send_photo(
             chat_id=chat_id,
             photo=photo_file,
@@ -959,8 +1350,6 @@ async def send_or_edit_profile(
             protect_content=True,
         )
         db.set_last_catalog_msg_id(user_id, sent.message_id)
-    except (TelegramForbiddenError, TelegramBadRequest):
-        pass
 
 
 async def refresh_user_active_profile_window(
@@ -971,7 +1360,8 @@ async def refresh_user_active_profile_window(
     win = db.get_user_window_state(user_id)
     cat_msg_id = win.get("last_catalog_msg_id")
     target_pid = priority_profile_id or win.get("last_viewed_profile_id")
-    profile = db.get_profile_by_id(int(target_pid)) if target_pid else db.get_adjacent_profile(None, "next")
+    filter_city = win.get("filter_city")
+    profile = db.get_profile_by_id(int(target_pid)) if target_pid else db.get_adjacent_profile(None, "next", city=filter_city)
     if not profile:
         return False
 
@@ -979,16 +1369,30 @@ async def refresh_user_active_profile_window(
     db.set_last_viewed_profile_id(user_id, pid)
     views_count = max(1, db.get_user_profile_views_count(user_id, pid))
     can_view = db.can_view_contact(user_id=user_id, profile_id=pid)
-    kb = build_profile_keyboard(profile, user_id=user_id)
-
-    photo_file = await build_watermarked_input_file(
+    pos_idx, pos_total = db.get_profile_position(profile_id=pid, city=filter_city)
+    pos_line = f"{pos_idx} из {pos_total}" if pos_idx > 0 and pos_total > 0 else ""
+    is_fav = db.is_favorite(user_id=user_id, profile_id=pid)
+    kb = await build_profile_keyboard(
         bot=bot,
-        file_id=profile["photo_file_id"],
         profile=profile,
         user_id=user_id,
-        can_view=can_view,
-        views_count=views_count,
+        is_fav=is_fav,
+        filter_city=filter_city,
     )
+
+    try:
+        photo_file = await build_watermarked_input_file(
+            bot=bot,
+            file_id=profile["photo_file_id"],
+            profile=profile,
+            user_id=user_id,
+            can_view=can_view,
+            views_count=views_count,
+            pos_line=pos_line,
+            is_fav=is_fav,
+        )
+    except Exception:
+        return False
 
     if cat_msg_id:
         try:
@@ -1016,29 +1420,222 @@ async def refresh_user_active_profile_window(
         return False
 
 
+async def _send_city_filter_menu(event: Message | CallbackQuery, bot: Bot, user_id: int) -> None:
+    cities = db.get_cities_with_counts()
+    current_city = db.get_user_filter_city(user_id)
+    if not cities:
+        await send_single_system_message(
+            bot=bot,
+            user_id=user_id,
+            text="В каталоге пока нет анкет с указанным городом.",
+            reply_markup=get_main_reply_keyboard(user_id),
+            protect_content=True,
+        )
+        return
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for idx, item in enumerate(cities[:20]):
+        c_name = item["city"]
+        cnt = item["cnt"]
+        mark = "✅ " if current_city and current_city.lower() == c_name.lower() else ""
+        btn = InlineKeyboardButton(text=f"{mark}{c_name} ({cnt})", callback_data=f"city:set:{idx}")
+        if rows and len(rows[-1]) < 2:
+            rows[-1].append(btn)
+        else:
+            rows.append([btn])
+
+    if current_city:
+        rows.append([InlineKeyboardButton(text="🔄 Сбросить фильтр (все города)", callback_data="city:reset")])
+
+    active_txt = f"\nТекущий фильтр: <b>{html.escape(current_city)}</b>" if current_city else "\nСейчас показаны <b>все города</b>."
+    await send_single_system_message(
+        bot=bot,
+        user_id=user_id,
+        text=f"🏙 <b>Выберите город для листания каталога:</b>{active_txt}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        protect_content=True,
+    )
+
+
+async def _send_favorites_menu(bot: Bot, user_id: int) -> None:
+    favs = db.get_user_favorites(user_id=user_id, limit=30)
+    if not favs:
+        await send_single_system_message(
+            bot=bot,
+            user_id=user_id,
+            text="☆ <b>Избранное пока пусто.</b>\nНажмите «☆ В избранное» на карточке анкеты, чтобы сохранить её.",
+            reply_markup=get_main_reply_keyboard(user_id),
+            protect_content=True,
+        )
+        return
+
+    lines = [f"⭐️ <b>Ваше избранное ({len(favs)}):</b>\n"]
+    rows: list[list[InlineKeyboardButton]] = []
+    for item in favs[:15]:
+        pid = int(item["id"])
+        lines.append(f"• <b>#{pid}</b> — {html.escape(str(item['name']))} ({html.escape(str(item['city']))})")
+        btn = InlineKeyboardButton(text=f"#{pid} {item['name']}", callback_data=f"fav:open:{pid}")
+        if rows and len(rows[-1]) < 2:
+            rows[-1].append(btn)
+        else:
+            rows.append([btn])
+
+    await send_single_system_message(
+        bot=bot,
+        user_id=user_id,
+        text="\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        protect_content=True,
+    )
+
+
 async def notify_admins(
     bot: Bot,
     text: str,
     exclude_user_id: Optional[int] = None,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
+    topic_user_id: Optional[int] = None,
+    topic_username: Optional[str] = None,
+    topic_first_name: Optional[str] = None,
+    photo_file_id: Optional[str] = None,
+    document_file_id: Optional[str] = None,
+    force_dm_if_no_topic: bool = True,
 ) -> None:
+    sent_to_topic = False
+    if topic_user_id:
+        sent_to_topic = await send_to_user_topic(
+            bot=bot,
+            user_id=topic_user_id,
+            text=text,
+            reply_markup=reply_markup,
+            photo_file_id=photo_file_id,
+            document_file_id=document_file_id,
+            username=topic_username,
+            first_name=topic_first_name,
+        )
+
+    # Когда информация отправлена в топик клиента, не дублируем её в личку админу
+    if sent_to_topic:
+        return
+    if topic_user_id and get_admin_forum_id() and not force_dm_if_no_topic:
+        return
+
     for admin_id in get_notified_admin_ids():
         if exclude_user_id and admin_id == exclude_user_id:
             continue
+        if admin_id == get_admin_forum_id():
+            continue
         try:
-            await bot.send_message(chat_id=admin_id, text=text, parse_mode="HTML", reply_markup=reply_markup)
-        except Exception:
+            if photo_file_id:
+                await bot.send_photo(
+                    chat_id=admin_id,
+                    photo=photo_file_id,
+                    caption=text,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                )
+            elif document_file_id:
+                await bot.send_document(
+                    chat_id=admin_id,
+                    document=document_file_id,
+                    caption=text,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                )
+            else:
+                await bot.send_message(
+                    chat_id=admin_id,
+                    text=text,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                )
+        except Exception as exc:
+            logger.warning("Не удалось отправить уведомление админу %s: %s", admin_id, exc)
             if admin_id == PRIMARY_ADMIN_ID and BACKUP_ADMIN_ID and db.get_active_admin_id() != BACKUP_ADMIN_ID:
                 db.failover_to_backup()
-                try:
+                with contextlib.suppress(Exception):
                     await bot.send_message(
                         chat_id=BACKUP_ADMIN_ID,
                         text=f"⚠️ Основной админ недоступен, права переведены на резервного.\n\n{text}",
                         parse_mode="HTML",
                         reply_markup=reply_markup,
                     )
-                except Exception:
-                    pass
+
+
+class ClientActionLogMiddleware(BaseMiddleware):
+    CALLBACK_LABELS = {
+        "send_receipt:start": "📎 Чек / скриншот",
+        "pay_done_notify": "✅ Я оплатил",
+        "search:prompt": "🔎 Поиск",
+        "city:menu": "🏙 Выбор города",
+        "city:reset": "🔄 Сброс города",
+    }
+
+    def _callback_label(self, data: str) -> Optional[str]:
+        if data in self.CALLBACK_LABELS:
+            return self.CALLBACK_LABELS[data]
+        parts = data.split(":")
+        if parts[0] == "fav" and len(parts) >= 3:
+            if parts[1] == "toggle":
+                return f"⭐️ Избранное #{parts[2]}"
+            if parts[1] == "open":
+                return f"⭐️ Открыл из избранного #{parts[2]}"
+        if parts[0] == "city" and parts[1] == "set":
+            return "🏙 Выбрал город"
+        if parts[0] == "buy_contact":
+            if len(parts) >= 3 and parts[1] == "one":
+                return f"🔓 Запрос контакта #{parts[2]}"
+            return "💳 Запрос покупки доступа"
+        if parts[0] == "nav" and len(parts) >= 2:
+            direction = "вперёд" if parts[1] == "next" else "назад" if parts[1] == "prev" else parts[1]
+            cur = f" с #{parts[2]}" if len(parts) >= 3 and parts[2].isdigit() else ""
+            return f"📋 Листает ({direction}{cur})"
+        if parts[0] == "msg_admin":
+            return "✉️ Связь с админом"
+        if parts[0] == "vip_check":
+            return "🔄 Проверка доступа"
+        return None
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: Dict[str, Any],
+    ) -> Any:
+        user = data.get("event_from_user")
+        bot: Optional[Bot] = data.get("bot") or getattr(event, "bot", None)
+        label = None
+
+        if user and bot and not db.is_any_admin(int(user.id)):
+            if isinstance(event, CallbackQuery) and event.data:
+                label = self._callback_label(event.data)
+            elif isinstance(event, Message) and event.chat.type == "private" and event.text:
+                txt = event.text.strip()
+                msg_labels = {
+                    "📋 Каталог": "📋 Каталог",
+                    "🏙 Город": "🏙 Город",
+                    "⭐️ Избранное": "⭐️ Избранное",
+                    "🔎 Поиск по номеру": "🔎 Поиск по номеру",
+                    "⭐️ Купить полный доступ": "⭐️ Купить полный доступ",
+                    "💳 Купить доступ": "💳 Купить доступ",
+                    "🎁 Донат": "🎁 Донат",
+                    "✉️ Написать админу": "✉️ Написать админу",
+                    "✉️ Написать администратору": "✉️ Написать админу",
+                    "✉️ Связь с админом": "✉️ Связь с админом",
+                    "❌ Отмена": "↩️ Отмена",
+                }
+                label = msg_labels.get(txt)
+
+            if label:
+                await log_client_activity(
+                    bot=bot,
+                    user_id=int(user.id),
+                    action_text=html.escape(label),
+                    username=getattr(user, "username", None),
+                    first_name=getattr(user, "first_name", None),
+                )
+
+        return await handler(event, data)
 
 
 async def background_backup_loop(bot: Bot) -> None:
@@ -1064,112 +1661,45 @@ async def background_backup_loop(bot: Bot) -> None:
             logger.error("Ошибка автобэкапа БД: %s", exc)
 
 
-# --- Встроенный фоновый воркер отслеживания ников клиентов ---
-
-async def _run_username_sync_once(bot: Bot, client: object) -> None:
-    users = await asyncio.to_thread(db.get_users_for_username_watch)
-    for item in users:
-        uid = int(item["user_id"])
-        try:
-            entity = await client.get_entity(uid)  # type: ignore[attr-defined]
-        except Exception:
-            continue
-
-        new_nick = (getattr(entity, "username", None) or "").strip() or None
-        new_fn = (getattr(entity, "first_name", None) or "").strip() or None
-        old_nick = (item.get("username") or "").strip() or None
-        old_fn = (item.get("first_name") or "").strip() or None
-
-        if new_nick != old_nick or new_fn != old_fn:
-            await asyncio.to_thread(db.log_user_identity_change, uid, old_nick, new_nick, old_fn, new_fn)
-            old_fmt = f"@{old_nick}" if old_nick else "—"
-            new_fmt = f"@{new_nick}" if new_nick else "удалён / нет ника"
-            await notify_admins(
-                bot,
-                f"🔄 <b>Воркер: клиент сменил данные</b>\n"
-                f"ID: <code>{uid}</code>\n"
-                f"Ник: {old_fmt} → {new_fmt}\n"
-                f"Имя: {old_fn or '—'} → {new_fn or '—'}",
-            )
-        await asyncio.sleep(1.5)
-
-
-async def background_username_worker_loop(bot: Bot) -> None:
-    global _TELETHON_CLIENT
-    if not TG_API_ID_RAW or not TG_API_ID_RAW.isdigit() or not TG_API_HASH:
-        return
-    try:
-        from telethon import TelegramClient
-    except ImportError:
-        await notify_admins(
-            bot,
-            "⚠️ Воркер не запущен: в окружении не установлен <code>Telethon</code>.",
-        )
-        return
-
-    api_id = int(TG_API_ID_RAW)
-    interval_sec = max(60, WORKER_INTERVAL_SECONDS)
-    client = TelegramClient(WORKER_SESSION_NAME, api_id, TG_API_HASH)
-
-    try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            await notify_admins(
-                bot,
-                f"⚠️ Воркер <code>{WORKER_SESSION_NAME}</code> не авторизован. "
-                f"Пройдите вход в сессию один раз через консоль.",
-            )
-            return
-
-        _TELETHON_CLIENT = client
-        while True:
-            try:
-                await _run_username_sync_once(bot=bot, client=client)
-            except Exception as exc:
-                logger.warning("Ошибка цикла воркера ников: %s", exc)
-            await asyncio.sleep(interval_sec)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        logger.error("Критическая ошибка воркера Telethon: %s", exc)
-    finally:
-        _TELETHON_CLIENT = None
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
-
-
 dp = Dispatcher()
+dp.message.middleware(ClientActionLogMiddleware())
+dp.callback_query.middleware(ClientActionLogMiddleware())
 dp.message.middleware(AntiFloodMiddleware(rate_limit=0.65, burst_limit=8, ban_seconds=15.0))
 dp.callback_query.middleware(AntiFloodMiddleware(rate_limit=0.45, burst_limit=10, ban_seconds=15.0))
 
 
-# ======================== ОТСЛЕЖИВАНИЕ ДОБАВЛЕНИЯ БОТА В VIP-КАНАЛ ========================
+# ======================== ПРИВЯЗКА ФОРУМА И ДОСТУПОВ ========================
 
-@dp.my_chat_member()
-async def on_bot_chat_member_update(event: ChatMemberUpdated, bot: Bot) -> None:
-    chat = event.chat
-    if str(chat.type) != "channel":
+@dp.message(Command("set_forum"))
+async def cmd_set_forum(message: Message, command: CommandObject) -> None:
+    if not message.from_user or not db.is_any_admin(message.from_user.id):
+        return
+    args = (command.args or "").strip()
+    if args:
+        try:
+            fid = int(args)
+        except ValueError:
+            await message.answer("ID супергруппы должен быть числом (например: <code>-1005772900733</code>).", parse_mode="HTML")
+            return
+        db.set_admin_forum_id(fid)
+        await message.answer(f"✅ Супергруппа с топиками привязана: <code>{fid}</code>", parse_mode="HTML")
         return
 
-    new_status = str(getattr(event.new_chat_member, "status", ""))
-    if new_status in {"administrator", "creator"}:
-        current_vip = get_vip_channel_id()
-        if not current_vip:
-            db.set_vip_channel_id(chat.id)
-            await notify_admins(
-                bot,
-                f"✅ <b>Бот назначен админом в VIP-канале</b>\n"
-                f"Канал: <b>{chat.title or 'Без названия'}</b>\n"
-                f"ID: <code>{chat.id}</code>\n"
-                f"Канал автоматически привязан для проверки подписки.",
-            )
-    elif new_status in {"left", "kicked"} and get_vip_channel_id() == chat.id:
-        await notify_admins(
-            bot,
-            f"⚠️ <b>Внимание!</b> Бота удалили из VIP-канала <code>{chat.id}</code> — проверка подписки не сможет работать, пока бота не вернут.",
+    if message.chat.type in {"group", "supergroup"}:
+        db.set_admin_forum_id(message.chat.id)
+        await message.answer(
+            f"✅ Эта супергруппа привязана как форум для топиков клиентов: <code>{message.chat.id}</code>",
+            parse_mode="HTML",
         )
+        return
+
+    cur_forum = get_admin_forum_id()
+    await message.answer(
+        f"🗂 <b>Настройки форума топиков</b>\n"
+        f"Текущий ID группы: <code>{cur_forum or 'не задан'}</code>\n\n"
+        f"Чтобы привязать: отправьте <code>/set_forum -1005772900733</code> или напишите <code>/set_forum</code> прямо в нужной супергруппе.",
+        parse_mode="HTML",
+    )
 
 
 @dp.message(Command("set_vip_channel"))
@@ -1179,51 +1709,27 @@ async def cmd_set_vip_channel(message: Message, command: CommandObject) -> None:
     args = (command.args or "").strip().split()
     if not args:
         cur_id = get_vip_channel_id()
-        cur_url = db.get_vip_channel_url(ENV_VIP_CHANNEL_URL) or "не задана"
         await message.answer(
-            f"🔐 <b>Настройки VIP-канала</b>\n"
-            f"ID канала: <code>{cur_id or 'не задан'}</code>\n"
-            f"Ссылка: <code>{cur_url}</code>\n\n"
-            f"Задать вручную: <code>/set_vip_channel -1001234567890 https://t.me/+ссылка</code>\n"
-            f"Или просто перешлите сюда любой пост из VIP-канала.",
+            f"🔐 <b>Проверка по каналу</b>\n"
+            f"ID канала: <code>{cur_id or 'не задан (отключена)'}</code>\n\n"
+            f"Задать ID: <code>/set_vip_channel -1001234567890</code> или <code>/set_vip_channel 0</code> для отключения.",
             parse_mode="HTML",
         )
         return
 
-    raw_id = args[0]
     try:
-        ch_id = int(raw_id)
+        ch_id = int(args[0])
     except ValueError:
-        await message.answer("ID канала должен быть числом (например: <code>-1001234567890</code>).", parse_mode="HTML")
+        await message.answer("ID канала должен быть числом (например: <code>-1001234567890</code> или <code>0</code>).", parse_mode="HTML")
         return
 
     db.set_vip_channel_id(ch_id)
-    if len(args) > 1:
-        db.set_vip_channel_url(args[1])
-
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
     await message.answer(
-        f"✅ VIP-канал обновлён: <code>{ch_id}</code>",
+        f"✅ Настройка проверки по каналу обновлена: <code>{ch_id}</code>",
         parse_mode="HTML",
-        reply_markup=get_main_reply_keyboard(message.from_user.id),
+        reply_markup=kb,
     )
-
-
-@dp.message(F.forward_from_chat)
-async def on_admin_forwarded_channel_post(message: Message) -> None:
-    if not message.from_user or not db.is_any_admin(message.from_user.id):
-        return
-    fchat = message.forward_from_chat
-    if fchat and str(fchat.type) == "channel":
-        db.set_vip_channel_id(fchat.id)
-        if getattr(fchat, "username", None):
-            db.set_vip_channel_url(f"https://t.me/{fchat.username}")
-        await message.answer(
-            f"✅ VIP-канал привязан по пересланному посту:\n"
-            f"Название: <b>{fchat.title or '—'}</b>\n"
-            f"ID: <code>{fchat.id}</code>",
-            parse_mode="HTML",
-            reply_markup=get_main_reply_keyboard(message.from_user.id),
-        )
 
 
 @dp.callback_query(F.data.startswith("vip_check:"))
@@ -1233,16 +1739,24 @@ async def cb_vip_recheck(callback: CallbackQuery, bot: Bot) -> None:
         return
     start_arg = callback.data.split(":", maxsplit=1)[1].strip().lstrip("#")
     if not await is_user_in_vip_channel(bot=bot, user_id=user.id):
-        await safe_callback_answer(callback, "Вы ещё не вступили в VIP-канал.", show_alert=True)
+        await safe_callback_answer(callback, "Доступ пока не открыт.", show_alert=True)
         return
 
     await safe_callback_answer(callback, "Доступ подтверждён!")
     await delete_previous_system_message(bot, user.id)
+    with contextlib.suppress(Exception):
+        await bot.send_message(
+            chat_id=user.id,
+            text="✅ Доступ открыт. Главное меню активировано:",
+            reply_markup=get_main_reply_keyboard(user.id),
+            protect_content=True,
+        )
 
+    filter_city = db.get_user_filter_city(user.id)
     profile = (
         db.get_profile_by_id(int(start_arg))
         if start_arg.isdigit()
-        else db.get_adjacent_profile(current_id=None, direction="next")
+        else db.get_adjacent_profile(current_id=None, direction="next", city=filter_city)
     )
     await send_or_edit_profile(
         callback,
@@ -1262,6 +1776,12 @@ async def cmd_cancel(message: Message, state: FSMContext, bot: Bot) -> None:
     if not message.from_user:
         return
     await state.clear()
+
+    if message.chat.type in {"group", "supergroup"}:
+        if db.is_any_admin(message.from_user.id):
+            await message.reply("Действие отменено.")
+        return
+
     if db.is_any_admin(message.from_user.id):
         await message.answer("Действие отменено.", reply_markup=get_main_reply_keyboard(message.from_user.id))
         return
@@ -1269,8 +1789,9 @@ async def cmd_cancel(message: Message, state: FSMContext, bot: Bot) -> None:
     await delete_user_message_silently(message)
     if not await ensure_vip_access_or_deny(message, bot=bot):
         return
+    filter_city = db.get_user_filter_city(message.from_user.id)
     last_pid = db.get_last_viewed_profile_id(message.from_user.id)
-    profile = db.get_profile_by_id(last_pid) if last_pid else db.get_adjacent_profile(None, "next")
+    profile = db.get_profile_by_id(last_pid) if last_pid else db.get_adjacent_profile(None, "next", city=filter_city)
     await send_or_edit_profile(
         message,
         bot=bot,
@@ -1281,44 +1802,72 @@ async def cmd_cancel(message: Message, state: FSMContext, bot: Bot) -> None:
     )
 
 
-# ======================== СТАРТ И НАВИГАЦИЯ КАТАЛОГА ========================
+# ======================== СТАРТ, НАВИГАЦИЯ, ГОРОД И ИЗБРАННОЕ ========================
 
 @dp.message(Command("start"))
 async def cmd_start(message: Message, command: CommandObject, state: FSMContext, bot: Bot) -> None:
     await state.clear()
     user = message.from_user
-    if not user:
+    if not user or message.chat.type != "private":
         return
 
     await delete_user_message_silently(message)
 
-    is_new = db.upsert_user(user_id=user.id, username=user.username, first_name=user.first_name)
-    if is_new and not db.is_any_admin(user.id):
-        nick = f"@{user.username}" if user.username else "без юзернейма"
-        full_name = user.full_name or "—"
-        prepaid_tag = " (✅ уже в базе VIP)" if db.has_any_paid_access(user.id) else ""
-        quick_kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
+    is_new, profile_changed = db.upsert_user(user_id=user.id, username=user.username, first_name=user.first_name)
+    args = (command.args or "").strip().lstrip("#")
+
+    if not db.is_any_admin(user.id):
+        if profile_changed:
+            await sync_user_topic_title_if_changed(
+                bot=bot,
+                user_id=user.id,
+                username=user.username,
+                first_name=user.first_name,
+            )
+
+        if is_new:
+            nick = f"@{user.username}" if user.username else "без юзернейма"
+            full_name = user.full_name or "—"
+            has_full = db.has_full_access(user.id)
+            prepaid_tag = " (⭐️ уже в VIP)" if has_full else (" (✅ уже в базе)" if db.has_any_paid_access(user.id) else "")
+            start_tag = f"\nПараметр запуска: <code>#{html.escape(args)}</code>" if args else ""
+            quick_rows: list[list[InlineKeyboardButton]] = []
+            if has_full:
+                quick_rows.append([
+                    InlineKeyboardButton(text="🎁 Донат", callback_data=f"adm_donate:{user.id}"),
+                    InlineKeyboardButton(text="⛔ Снять доступ", callback_data=f"adm_revoke:{user.id}"),
+                ])
+            else:
+                quick_rows.append([
                     InlineKeyboardButton(text="💳 Отправить карту", callback_data=f"adm_card:{user.id}"),
                     InlineKeyboardButton(text="✅ Полный доступ", callback_data=f"adm_grant:{user.id}"),
-                ],
-                [
-                    InlineKeyboardButton(text="💬 Написать", callback_data=f"adm_reply:{user.id}"),
-                ],
-            ]
-        )
-        await notify_admins(
-            bot,
-            f"🆕 <b>Новый пользователь в боте{prepaid_tag}</b>\n"
-            f"ID: <code>{user.id}</code>\n"
-            f"Имя: {full_name}\n"
-            f"Ник: {nick}",
-            exclude_user_id=user.id,
-            reply_markup=quick_kb,
-        )
-
-    args = (command.args or "").strip().lstrip("#")
+                ])
+                quick_rows.append([
+                    InlineKeyboardButton(text="🎁 Донат", callback_data=f"adm_donate:{user.id}"),
+                ])
+            quick_rows.append([InlineKeyboardButton(text="💬 Написать", callback_data=f"adm_reply:{user.id}")])
+            quick_kb = InlineKeyboardMarkup(inline_keyboard=quick_rows)
+            await notify_admins(
+                bot,
+                f"🆕 <b>Новый пользователь в боте{prepaid_tag}</b>\n"
+                f"ID: <code>{user.id}</code>\n"
+                f"Имя: {html.escape(full_name)}\n"
+                f"Ник: {html.escape(nick)}{start_tag}",
+                exclude_user_id=user.id,
+                reply_markup=quick_kb,
+                topic_user_id=user.id,
+                topic_username=user.username,
+                topic_first_name=user.first_name,
+            )
+        else:
+            arg_info = f" по #{html.escape(args)}" if args else ""
+            await log_client_activity(
+                bot=bot,
+                user_id=user.id,
+                action_text=f"🚀 Старт{arg_info}",
+                username=user.username,
+                first_name=user.first_name,
+            )
 
     if not await ensure_vip_access_or_deny(message, bot=bot, start_arg=args):
         return
@@ -1329,6 +1878,14 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext,
             text="Панель администратора активна:",
             reply_markup=get_main_reply_keyboard(user.id),
         )
+    else:
+        with contextlib.suppress(Exception):
+            await bot.send_message(
+                chat_id=user.id,
+                text="✅ Главное меню активно:",
+                reply_markup=get_main_reply_keyboard(user.id),
+                protect_content=True,
+            )
 
     if args.isdigit():
         profile = db.get_profile_by_id(int(args))
@@ -1342,7 +1899,8 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext,
         )
         return
 
-    first_profile = db.get_adjacent_profile(current_id=None, direction="next")
+    filter_city = db.get_user_filter_city(user.id)
+    first_profile = db.get_adjacent_profile(current_id=None, direction="next", city=filter_city)
     await send_or_edit_profile(
         message,
         bot=bot,
@@ -1356,13 +1914,14 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext,
 @dp.message(F.text == "📋 Каталог")
 async def btn_catalog(message: Message, state: FSMContext, bot: Bot) -> None:
     await state.clear()
-    if not message.from_user:
+    if not message.from_user or message.chat.type != "private":
         return
     await delete_user_message_silently(message)
     if not await ensure_vip_access_or_deny(message, bot=bot):
         return
 
-    first_profile = db.get_adjacent_profile(current_id=None, direction="next")
+    filter_city = db.get_user_filter_city(message.from_user.id)
+    first_profile = db.get_adjacent_profile(current_id=None, direction="next", city=filter_city)
     await send_or_edit_profile(
         message,
         bot=bot,
@@ -1371,6 +1930,111 @@ async def btn_catalog(message: Message, state: FSMContext, bot: Bot) -> None:
         edit_existing=False,
         replace_previous=True,
     )
+
+
+@dp.message(F.text == "🏙 Город")
+async def btn_city_filter(message: Message, state: FSMContext, bot: Bot) -> None:
+    await state.clear()
+    if not message.from_user or message.chat.type != "private":
+        return
+    await delete_user_message_silently(message)
+    if not await ensure_vip_access_or_deny(message, bot=bot):
+        return
+    await _send_city_filter_menu(message, bot=bot, user_id=message.from_user.id)
+
+
+@dp.callback_query(F.data == "city:menu")
+async def cb_city_menu(callback: CallbackQuery, bot: Bot) -> None:
+    if not callback.from_user:
+        return
+    await safe_callback_answer(callback)
+    if not await ensure_vip_access_or_deny(callback, bot=bot):
+        return
+    await _send_city_filter_menu(callback, bot=bot, user_id=callback.from_user.id)
+
+
+@dp.callback_query(F.data.startswith("city:set:"))
+async def cb_city_set(callback: CallbackQuery, bot: Bot) -> None:
+    if not callback.from_user or not callback.data:
+        return
+    if not await ensure_vip_access_or_deny(callback, bot=bot):
+        return
+    idx_str = callback.data.split(":", maxsplit=2)[2]
+    cities = db.get_cities_with_counts()
+    if not idx_str.isdigit() or int(idx_str) >= len(cities):
+        await safe_callback_answer(callback, "Город не найден", show_alert=True)
+        return
+    chosen_city = cities[int(idx_str)]["city"]
+    db.set_user_filter_city(callback.from_user.id, chosen_city)
+    await safe_callback_answer(callback, f"Город: {chosen_city}")
+    first_in_city = db.get_adjacent_profile(current_id=None, direction="next", city=chosen_city)
+    await send_or_edit_profile(
+        callback,
+        bot=bot,
+        user_id=callback.from_user.id,
+        profile=first_in_city,
+        edit_existing=False,
+        replace_previous=True,
+    )
+
+
+@dp.callback_query(F.data == "city:reset")
+async def cb_city_reset(callback: CallbackQuery, bot: Bot) -> None:
+    if not callback.from_user:
+        return
+    if not await ensure_vip_access_or_deny(callback, bot=bot):
+        return
+    db.set_user_filter_city(callback.from_user.id, None)
+    await safe_callback_answer(callback, "Фильтр по городу сброшен")
+    cur_pid = db.get_last_viewed_profile_id(callback.from_user.id)
+    prof = db.get_profile_by_id(cur_pid) if cur_pid else db.get_adjacent_profile(None, "next", city=None)
+    await send_or_edit_profile(
+        callback,
+        bot=bot,
+        user_id=callback.from_user.id,
+        profile=prof,
+        edit_existing=True,
+    )
+
+
+@dp.message(F.text == "⭐️ Избранное")
+async def btn_favorites(message: Message, state: FSMContext, bot: Bot) -> None:
+    await state.clear()
+    if not message.from_user or message.chat.type != "private":
+        return
+    await delete_user_message_silently(message)
+    if not await ensure_vip_access_or_deny(message, bot=bot):
+        return
+    await _send_favorites_menu(bot=bot, user_id=message.from_user.id)
+
+
+@dp.callback_query(F.data.startswith("fav:"))
+async def cb_favorites_action(callback: CallbackQuery, bot: Bot) -> None:
+    if not callback.from_user or not callback.data:
+        return
+    if not await ensure_vip_access_or_deny(callback, bot=bot):
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 3 or not parts[2].isdigit():
+        await safe_callback_answer(callback)
+        return
+    action = parts[1]
+    pid = int(parts[2])
+    uid = callback.from_user.id
+
+    if action == "toggle":
+        added = db.toggle_favorite(user_id=uid, profile_id=pid)
+        await safe_callback_answer(
+            callback,
+            "Добавлено в избранное" if added else "Удалено из избранного",
+            show_alert=False,
+        )
+        prof = db.get_profile_by_id(pid)
+        if prof:
+            await send_or_edit_profile(callback, bot=bot, user_id=uid, profile=prof, edit_existing=True)
+    elif action == "open":
+        prof = db.get_profile_by_id(pid)
+        await send_or_edit_profile(callback, bot=bot, user_id=uid, profile=prof, edit_existing=False, replace_previous=True)
 
 
 @dp.callback_query(F.data.startswith("nav:"))
@@ -1386,7 +2050,8 @@ async def cb_navigate(callback: CallbackQuery, bot: Bot) -> None:
         return
     _, direction, current_id_str = parts
     current_id = int(current_id_str) if current_id_str.isdigit() else None
-    next_profile = db.get_adjacent_profile(current_id=current_id, direction=direction)
+    filter_city = db.get_user_filter_city(callback.from_user.id)
+    next_profile = db.get_adjacent_profile(current_id=current_id, direction=direction, city=filter_city)
 
     if not next_profile:
         await safe_callback_answer(callback, "Анкет пока нет", show_alert=False)
@@ -1436,6 +2101,13 @@ async def fsm_search_number(message: Message, state: FSMContext, bot: Bot) -> No
 
     raw = (message.text or "").strip().lstrip("#")
     if not raw.isdigit():
+        await log_client_activity(
+            bot=bot,
+            user_id=message.from_user.id,
+            action_text=f"🔎 Некорректный номер: <code>{html.escape(raw[:40])}</code>",
+            username=message.from_user.username,
+            first_name=message.from_user.first_name,
+        )
         await send_single_system_message(
             bot=bot,
             user_id=message.from_user.id,
@@ -1446,7 +2118,15 @@ async def fsm_search_number(message: Message, state: FSMContext, bot: Bot) -> No
         return
 
     await state.clear()
-    profile = db.get_profile_by_id(int(raw))
+    num = int(raw)
+    await log_client_activity(
+        bot=bot,
+        user_id=message.from_user.id,
+        action_text=f"🔎 Поиск <b>#{num}</b>",
+        username=message.from_user.username,
+        first_name=message.from_user.first_name,
+    )
+    profile = db.get_profile_by_id(num)
     await send_or_edit_profile(
         message,
         bot=bot,
@@ -1486,23 +2166,30 @@ async def cmd_profile_by_id(message: Message, command: CommandObject, bot: Bot) 
     )
 
 
-# ======================== ПОКУПКА КОНТАКТА, ЧЕК ОПЛАТЫ И ПОЛНЫЙ ДОСТУП ========================
+# ======================== ПОКУПКА КОНТАКТА, ДОНАТ ОТ КЛИЕНТА, ЧЕК И ПОЛНЫЙ ДОСТУП ========================
 
-def _build_admin_payment_review_keyboard(user_id: int, last_pid: Optional[int]) -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton(text="✅ Выдать полный доступ", callback_data=f"adm_grant:{user_id}")],
-    ]
-    if last_pid:
+def _build_admin_payment_review_keyboard(
+    user_id: int,
+    last_pid: Optional[int],
+    payment_msg_id: Optional[int] = None,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if not db.has_full_access(user_id):
+        rows.append([InlineKeyboardButton(text="✅ Выдать полный доступ", callback_data=f"adm_grant:{user_id}")])
+    if last_pid and not db.can_view_contact(user_id, last_pid):
         rows.append([
             InlineKeyboardButton(
                 text=f"🔓 Открыть контакт #{last_pid}",
                 callback_data=f"adm_contact_one:{user_id}:{last_pid}",
             )
         ])
+    del_cb = f"adm_del_card:{user_id}:{payment_msg_id}" if payment_msg_id else f"adm_del_card:{user_id}"
     rows.append([
-        InlineKeyboardButton(text="🗑 Удалить карту у клиента", callback_data=f"adm_del_card:{user_id}"),
+        InlineKeyboardButton(text="🎁 Донат", callback_data=f"adm_donate:{user_id}"),
         InlineKeyboardButton(text="💬 Написать", callback_data=f"adm_reply:{user_id}"),
     ])
+    if payment_msg_id:
+        rows.append([InlineKeyboardButton(text="🗑 Удалить сообщение у клиента", callback_data=del_cb)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1511,10 +2198,14 @@ async def _forward_receipt_to_admins(message: Message, bot: Bot) -> bool:
     if not user:
         return False
 
-    db.upsert_user(user.id, user.username, user.first_name)
+    _, profile_changed = db.upsert_user(user.id, user.username, user.first_name)
+    if profile_changed:
+        await sync_user_topic_title_if_changed(bot=bot, user_id=user.id, username=user.username, first_name=user.first_name)
+
     nick = f"@{user.username}" if user.username else "без юзернейма"
     last_pid = db.get_last_viewed_profile_id(user.id)
-    review_kb = _build_admin_payment_review_keyboard(user.id, last_pid)
+    pay_msg_id = db.get_last_payment_msg_id(user.id)
+    review_kb = _build_admin_payment_review_keyboard(user.id, last_pid, payment_msg_id=pay_msg_id)
     caption_user = (message.caption or "").strip()
     extra_caption = f"\nКомментарий: {html.escape(caption_user)}" if caption_user else ""
 
@@ -1526,38 +2217,96 @@ async def _forward_receipt_to_admins(message: Message, bot: Bot) -> bool:
 
     if message.photo:
         file_id = message.photo[-1].file_id
-        for admin_id in get_notified_admin_ids():
-            try:
-                await bot.send_photo(
-                    chat_id=admin_id,
-                    photo=file_id,
-                    caption=header,
-                    parse_mode="HTML",
-                    reply_markup=review_kb,
-                )
-            except Exception:
-                continue
+        await notify_admins(
+            bot,
+            text=header,
+            reply_markup=review_kb,
+            topic_user_id=user.id,
+            topic_username=user.username,
+            topic_first_name=user.first_name,
+            photo_file_id=file_id,
+        )
         return True
 
     if message.document:
         file_id = message.document.file_id
-        for admin_id in get_notified_admin_ids():
-            try:
-                await bot.send_document(
-                    chat_id=admin_id,
-                    document=file_id,
-                    caption=header,
-                    parse_mode="HTML",
-                    reply_markup=review_kb,
-                )
-            except Exception:
-                continue
+        await notify_admins(
+            bot,
+            text=header,
+            reply_markup=review_kb,
+            topic_user_id=user.id,
+            topic_username=user.username,
+            topic_first_name=user.first_name,
+            document_file_id=file_id,
+        )
         return True
 
     return False
 
 
-@dp.message(F.text == "⭐️ Купить полный доступ")
+@dp.message(F.chat.type == "private", F.text == "🎁 Донат", ~F.from_user.id.func(db.can_manage_catalog_and_access))
+async def client_request_donate(message: Message, bot: Bot) -> None:
+    user = message.from_user
+    if not user:
+        return
+    await delete_user_message_silently(message)
+
+    _, profile_changed = db.upsert_user(user.id, user.username, user.first_name)
+    if profile_changed:
+        await sync_user_topic_title_if_changed(bot=bot, user_id=user.id, username=user.username, first_name=user.first_name)
+
+    nick = f"@{user.username}" if user.username else "без юзернейма"
+    full_name = user.full_name or "—"
+    saved_donate = get_saved_donate_template()
+
+    if saved_donate:
+        msg_id = await send_donate_to_user(bot=bot, user_id=user.id, donate_text=saved_donate)
+        manage_kb = _build_card_admin_keyboard(user_id=user.id, payment_msg_id=msg_id)
+        await notify_admins(
+            bot,
+            f"🎁 <b>Клиент нажал «Донат» — реквизиты выданы автоматически</b>\n"
+            f"ID: <code>{user.id}</code>\n"
+            f"Имя: {html.escape(full_name)}\n"
+            f"Ник: {html.escape(nick)}\n"
+            f"Сообщение в чате клиента: <code>{msg_id}</code>",
+            reply_markup=manage_kb,
+            topic_user_id=user.id,
+            topic_username=user.username,
+            topic_first_name=user.first_name,
+        )
+        return
+
+    req_kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🎁 Отправить донат", callback_data=f"adm_donate:{user.id}"),
+                InlineKeyboardButton(text="💬 Написать", callback_data=f"adm_reply:{user.id}"),
+            ]
+        ]
+    )
+    await notify_admins(
+        bot,
+        f"🎁 <b>Запрос реквизитов для доната от VIP-клиента</b>\n"
+        f"ID: <code>{user.id}</code>\n"
+        f"Имя: {html.escape(full_name)}\n"
+        f"Ник: {html.escape(nick)}",
+        reply_markup=req_kb,
+        topic_user_id=user.id,
+        topic_username=user.username,
+        topic_first_name=user.first_name,
+    )
+    has_access = await is_user_in_vip_channel(bot=bot, user_id=user.id)
+    user_kb = get_main_reply_keyboard(user.id) if has_access else get_no_access_reply_keyboard()
+    await send_single_system_message(
+        bot=bot,
+        user_id=user.id,
+        text="🎁 <b>Запрос на реквизиты для доната передан администратору!</b>\nОжидайте сообщение в этом чате.",
+        reply_markup=user_kb,
+        protect_content=True,
+    )
+
+
+@dp.message(F.text.in_({"⭐️ Купить полный доступ", "💳 Купить доступ"}))
 @dp.callback_query(F.data.startswith("buy_contact:"))
 async def user_request_contact_purchase(event: Message | CallbackQuery, bot: Bot) -> None:
     user = event.from_user
@@ -1565,30 +2314,31 @@ async def user_request_contact_purchase(event: Message | CallbackQuery, bot: Bot
         return
     if isinstance(event, Message):
         await delete_user_message_silently(event)
-    if not await ensure_vip_access_or_deny(event, bot=bot):
-        return
 
-    db.upsert_user(user.id, user.username, user.first_name)
+    _, profile_changed = db.upsert_user(user.id, user.username, user.first_name)
+    if profile_changed:
+        await sync_user_topic_title_if_changed(bot=bot, user_id=user.id, username=user.username, first_name=user.first_name)
 
     mode = "full"
     profile_id: Optional[int] = None
     if isinstance(event, CallbackQuery) and event.data:
         parts = event.data.split(":")
-        if len(parts) >= 2:
+        if len(parts) >= 2 and parts[1] in {"full", "one"}:
             mode = parts[1]
         if len(parts) == 3 and parts[2].isdigit():
             profile_id = int(parts[2])
 
-    if mode == "one" and profile_id and db.can_view_contact(user.id, profile_id):
-        msg = f"Контакт анкеты #{profile_id} у вас уже открыт!"
+    has_access = await is_user_in_vip_channel(bot=bot, user_id=user.id)
+    if db.has_full_access(user.id) or (has_access and mode == "full"):
+        msg = "У вас уже есть VIP / полный доступ ко всем анкетам."
         if isinstance(event, CallbackQuery):
             await safe_callback_answer(event, msg, show_alert=True)
         else:
-            await send_single_system_message(bot, user.id, msg, reply_markup=get_main_reply_keyboard(user.id))
+            await send_single_system_message(bot, user.id, f"✅ {msg}", reply_markup=get_main_reply_keyboard(user.id))
         return
 
-    if mode == "full" and db.has_full_access(user.id):
-        msg = "Полный доступ ко всем анкетам у вас уже открыт!"
+    if has_access and mode == "one" and profile_id and db.can_view_contact(user.id, profile_id):
+        msg = f"Контакт анкеты #{profile_id} у вас уже открыт!"
         if isinstance(event, CallbackQuery):
             await safe_callback_answer(event, msg, show_alert=True)
         else:
@@ -1600,6 +2350,8 @@ async def user_request_contact_purchase(event: Message | CallbackQuery, bot: Bot
 
     nick = f"@{user.username}" if user.username else "без юзернейма"
     full_name = user.full_name or "—"
+    pay_msg_id = db.get_last_payment_msg_id(user.id)
+    del_cb = f"adm_del_card:{user.id}:{pay_msg_id}" if pay_msg_id else f"adm_del_card:{user.id}"
 
     if mode == "one" and profile_id:
         prof = db.get_profile_by_id(profile_id)
@@ -1608,10 +2360,13 @@ async def user_request_contact_purchase(event: Message | CallbackQuery, bot: Bot
     else:
         title = "⭐️ <b>Запрос на покупку ПОЛНОГО ДОСТУПА ко всем анкетам</b>"
 
-    rows = [
-        [InlineKeyboardButton(text="💳 Отправить карту", callback_data=f"adm_card:{user.id}")],
-    ]
-    if profile_id:
+    rows: list[list[InlineKeyboardButton]] = []
+    if not db.has_full_access(user.id):
+        rows.append([
+            InlineKeyboardButton(text="💳 Отправить карту", callback_data=f"adm_card:{user.id}"),
+            InlineKeyboardButton(text="✅ Выдать полный доступ", callback_data=f"adm_grant:{user.id}"),
+        ])
+    if profile_id and not db.can_view_contact(user.id, profile_id):
         rows.append([
             InlineKeyboardButton(
                 text=f"🔓 Открыть контакт #{profile_id}",
@@ -1619,28 +2374,34 @@ async def user_request_contact_purchase(event: Message | CallbackQuery, bot: Bot
             )
         ])
     rows.append([
-        InlineKeyboardButton(text="✅ Выдать полный доступ", callback_data=f"adm_grant:{user.id}"),
+        InlineKeyboardButton(text="🎁 Донат", callback_data=f"adm_donate:{user.id}"),
         InlineKeyboardButton(text="💬 Написать", callback_data=f"adm_reply:{user.id}"),
     ])
+    if pay_msg_id:
+        rows.append([InlineKeyboardButton(text="🗑 Удалить сообщение у клиента", callback_data=del_cb)])
 
     await notify_admins(
         bot,
         f"{title}\n"
         f"ID: <code>{user.id}</code>\n"
-        f"Имя: {full_name}\n"
-        f"Ник: {nick}",
+        f"Имя: {html.escape(full_name)}\n"
+        f"Ник: {html.escape(nick)}",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        topic_user_id=user.id,
+        topic_username=user.username,
+        topic_first_name=user.first_name,
     )
 
     reply_text = (
-        "⏳ <b>Заявка отправлена администратору!</b>\n"
-        "Ожидайте реквизиты для оплаты. После одобрения контакты откроются автоматически."
+        "⏳ <b>Заявка на покупку доступа отправлена администратору!</b>\n"
+        "Ожидайте реквизиты для оплаты. После одобрения доступ откроется автоматически."
     )
+    user_kb = get_main_reply_keyboard(user.id) if has_access else get_no_access_reply_keyboard()
     await send_single_system_message(
         bot=bot,
         user_id=user.id,
         text=reply_text,
-        reply_markup=get_main_reply_keyboard(user.id),
+        reply_markup=user_kb,
         protect_content=True,
     )
 
@@ -1651,8 +2412,6 @@ async def cb_start_send_receipt(callback: CallbackQuery, state: FSMContext, bot:
     if not user:
         return
     await safe_callback_answer(callback)
-    if not await ensure_vip_access_or_deny(callback, bot=bot):
-        return
 
     await state.set_state(PaymentReceiptFSM.waiting_receipt)
     await send_single_system_message(
@@ -1672,11 +2431,15 @@ async def fsm_receive_payment_receipt(message: Message, state: FSMContext, bot: 
         return
 
     await delete_user_message_silently(message)
-    if not await ensure_vip_access_or_deny(message, bot=bot):
-        await state.clear()
-        return
 
     if not message.photo and not message.document:
+        await log_client_activity(
+            bot=bot,
+            user_id=user.id,
+            action_text=f"🧾 Текст вместо чека: <code>{html.escape((message.text or '')[:80])}</code>",
+            username=message.from_user.username,
+            first_name=message.from_user.first_name,
+        )
         await send_single_system_message(
             bot=bot,
             user_id=user.id,
@@ -1689,11 +2452,13 @@ async def fsm_receive_payment_receipt(message: Message, state: FSMContext, bot: 
     await state.clear()
     await _forward_receipt_to_admins(message=message, bot=bot)
     await delete_payment_message_for_user(bot=bot, user_id=user.id)
+    has_access = await is_user_in_vip_channel(bot=bot, user_id=user.id)
+    user_kb = get_main_reply_keyboard(user.id) if has_access else get_no_access_reply_keyboard()
     await send_single_system_message(
         bot=bot,
         user_id=user.id,
-        text="✅ <b>Чек отправлен администратору на проверку!</b>\nКак только оплата подтвердится, контакты откроются автоматически.",
-        reply_markup=get_main_reply_keyboard(user.id),
+        text="✅ <b>Чек отправлен администратору на проверку!</b>\nКак только оплата подтвердится, доступ откроется автоматически.",
+        reply_markup=user_kb,
         protect_content=True,
     )
 
@@ -1706,7 +2471,8 @@ async def user_paid_notify(callback: CallbackQuery, bot: Bot) -> None:
     await safe_callback_answer(callback, "Уведомление отправлено")
     nick = f"@{user.username}" if user.username else "без юзернейма"
     last_pid = db.get_last_viewed_profile_id(user.id)
-    review_kb = _build_admin_payment_review_keyboard(user.id, last_pid)
+    pay_msg_id = db.get_last_payment_msg_id(user.id)
+    review_kb = _build_admin_payment_review_keyboard(user.id, last_pid, payment_msg_id=pay_msg_id)
 
     await notify_admins(
         bot,
@@ -1715,19 +2481,24 @@ async def user_paid_notify(callback: CallbackQuery, bot: Bot) -> None:
         f"Последняя открытая анкета: <b>#{last_pid or '—'}</b>\n"
         f"Проверьте поступление и откройте доступ:",
         reply_markup=review_kb,
+        topic_user_id=user.id,
+        topic_username=user.username,
+        topic_first_name=user.first_name,
     )
+    has_access = await is_user_in_vip_channel(bot=bot, user_id=user.id)
+    user_kb = get_main_reply_keyboard(user.id) if has_access else get_no_access_reply_keyboard()
     await send_single_system_message(
         bot=bot,
         user_id=user.id,
         text="⏳ <b>Уведомление об оплате передано администратору.</b>\nПри желании можете также прикрепить скриншот чека прямо в этот чат.",
-        reply_markup=get_main_reply_keyboard(user.id),
+        reply_markup=user_kb,
         protect_content=True,
     )
 
 
-# ======================== СВЯЗЬ С АДМИНОМ ========================
+# ======================== СВЯЗЬ С АДМИНОМ И ТОПИКИ ========================
 
-@dp.message(F.text.in_({"✉️ Написать админу", "✉️ Написать администратору"}))
+@dp.message(F.text.in_({"✉️ Написать админу", "✉️ Написать администратору", "✉️ Связь с админом"}))
 @dp.callback_query(F.data.startswith("msg_admin:"))
 async def start_msg_admin(event: Message | CallbackQuery, state: FSMContext, bot: Bot) -> None:
     user = event.from_user
@@ -1737,8 +2508,6 @@ async def start_msg_admin(event: Message | CallbackQuery, state: FSMContext, bot
         await delete_user_message_silently(event)
     else:
         await safe_callback_answer(event)
-    if not await ensure_vip_access_or_deny(event, bot=bot):
-        return
 
     profile_id: Optional[int] = None
     if isinstance(event, CallbackQuery) and event.data:
@@ -1772,31 +2541,40 @@ async def fsm_msg_admin_send(message: Message, state: FSMContext, bot: Bot) -> N
         return
 
     await delete_user_message_silently(message)
-    if not await ensure_vip_access_or_deny(message, bot=bot):
-        await state.clear()
-        return
 
-    db.upsert_user(message.from_user.id, message.from_user.username, message.from_user.first_name)
+    _, profile_changed = db.upsert_user(message.from_user.id, message.from_user.username, message.from_user.first_name)
+    if profile_changed:
+        await sync_user_topic_title_if_changed(
+            bot=bot,
+            user_id=message.from_user.id,
+            username=message.from_user.username,
+            first_name=message.from_user.first_name,
+        )
+
     nick = f"@{message.from_user.username}" if message.from_user.username else "без юзернейма"
     profile_id = data.get("profile_id") or db.get_last_viewed_profile_id(message.from_user.id)
     context_line = f"📋 Анкета: <b>#{profile_id}</b>\n" if profile_id else ""
 
-    rows = [
+    rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
                 text="💬 Ответить",
                 callback_data=f"adm_reply:{message.from_user.id}:{profile_id or 0}",
             ),
-            InlineKeyboardButton(text="💳 Отправить карту", callback_data=f"adm_card:{message.from_user.id}"),
+            InlineKeyboardButton(text="🎁 Донат", callback_data=f"adm_donate:{message.from_user.id}"),
         ]
     ]
-    if profile_id:
+    if not db.has_full_access(message.from_user.id):
+        rows.append([
+            InlineKeyboardButton(text="💳 Отправить карту", callback_data=f"adm_card:{message.from_user.id}"),
+            InlineKeyboardButton(text="✅ Полный доступ", callback_data=f"adm_grant:{message.from_user.id}"),
+        ])
+    if profile_id and not db.can_view_contact(message.from_user.id, int(profile_id)):
         rows.append([
             InlineKeyboardButton(
                 text=f"🔓 Открыть контакт #{profile_id}",
                 callback_data=f"adm_contact_one:{message.from_user.id}:{profile_id}",
-            ),
-            InlineKeyboardButton(text="✅ Полный доступ", callback_data=f"adm_grant:{message.from_user.id}"),
+            )
         ])
 
     reply_kb = InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1813,6 +2591,9 @@ async def fsm_msg_admin_send(message: Message, state: FSMContext, bot: Bot) -> N
             f"От: <code>{message.from_user.id}</code> ({nick})\n"
             f"Текст: {html.escape(message.text)}",
             reply_markup=reply_kb,
+            topic_user_id=message.from_user.id,
+            topic_username=message.from_user.username,
+            topic_first_name=message.from_user.first_name,
         )
     else:
         await send_single_system_message(
@@ -1824,11 +2605,13 @@ async def fsm_msg_admin_send(message: Message, state: FSMContext, bot: Bot) -> N
         )
         return
 
+    has_access = await is_user_in_vip_channel(bot=bot, user_id=message.from_user.id)
+    user_kb = get_main_reply_keyboard(message.from_user.id) if has_access else get_no_access_reply_keyboard()
     await send_single_system_message(
         bot=bot,
         user_id=message.from_user.id,
         text="✅ Передано администратору. Ответ придёт прямо в этот бот.",
-        reply_markup=get_main_reply_keyboard(message.from_user.id),
+        reply_markup=user_kb,
         protect_content=True,
     )
 
@@ -1848,10 +2631,11 @@ async def cb_admin_reply_start(callback: CallbackQuery, state: FSMContext) -> No
     await state.set_state(AdminReplyFSM.text)
     await state.update_data(target_user_id=int(target_id_str), profile_id=prof_id)
     if callback.message:
+        cancel_kb = get_cancel_keyboard() if callback.message.chat.type == "private" else None
         await callback.message.answer(
             f"Введите текст ответа для пользователя <code>{target_id_str}</code>:",
             parse_mode="HTML",
-            reply_markup=get_cancel_keyboard(),
+            reply_markup=cancel_kb,
         )
 
 
@@ -1864,25 +2648,36 @@ async def fsm_admin_reply_send(message: Message, state: FSMContext, bot: Bot) ->
     target_id = int(data["target_user_id"])
     prof_id = int(data.get("profile_id") or 0)
 
+    if _is_payment_card_message(message.text):
+        msg_id = await send_card_to_user(bot=bot, user_id=target_id, card_text=message.text)
+        await message.answer(
+            f"✅ Реквизиты отправлены пользователю <code>{target_id}</code> (msg_id: <code>{msg_id}</code>).",
+            parse_mode="HTML",
+            reply_markup=get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None,
+        )
+        return
+
     header = f"💬 <b>Ответ администратора (Анкета #{prof_id}):</b>\n" if prof_id else "💬 <b>Ответ администратора:</b>\n"
+    has_access = await is_user_in_vip_channel(bot=bot, user_id=target_id)
+    target_kb = get_main_reply_keyboard(target_id) if has_access else get_no_access_reply_keyboard()
 
     try:
         await send_single_system_message(
             bot=bot,
             user_id=target_id,
             text=f"{header}{html.escape(message.text)}",
-            reply_markup=get_main_reply_keyboard(target_id),
+            reply_markup=target_kb,
             protect_content=True,
         )
         await message.answer(
             f"✅ Ответ отправлен пользователю <code>{target_id}</code>.",
             parse_mode="HTML",
-            reply_markup=get_main_reply_keyboard(message.from_user.id),
+            reply_markup=get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None,
         )
     except Exception as exc:
         await message.answer(
             f"Не удалось отправить сообщение: {exc}",
-            reply_markup=get_main_reply_keyboard(message.from_user.id),
+            reply_markup=get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None,
         )
 
 
@@ -1895,13 +2690,21 @@ async def cmd_admin_reply(message: Message, command: CommandObject, bot: Bot) ->
         await message.answer("Формат: <code>/reply user_id текст ответа</code>", parse_mode="HTML")
         return
     target_id = int(args[0])
-    reply_text = html.escape(args[1])
+    raw_text = args[1]
+    if _is_payment_card_message(raw_text):
+        msg_id = await send_card_to_user(bot=bot, user_id=target_id, card_text=raw_text)
+        await message.answer(f"✅ Реквизиты отправлены пользователю <code>{target_id}</code> (msg_id: <code>{msg_id}</code>).", parse_mode="HTML")
+        return
+
+    reply_text = html.escape(raw_text)
+    has_access = await is_user_in_vip_channel(bot=bot, user_id=target_id)
+    target_kb = get_main_reply_keyboard(target_id) if has_access else get_no_access_reply_keyboard()
     try:
         await send_single_system_message(
             bot=bot,
             user_id=target_id,
             text=f"💬 <b>Ответ администратора:</b>\n{reply_text}",
-            reply_markup=get_main_reply_keyboard(target_id),
+            reply_markup=target_kb,
             protect_content=True,
         )
         await message.answer(f"✅ Ответ отправлен пользователю <code>{target_id}</code>.", parse_mode="HTML")
@@ -1909,7 +2712,124 @@ async def cmd_admin_reply(message: Message, command: CommandObject, bot: Bot) ->
         await message.answer(f"Не удалось отправить сообщение: {exc}")
 
 
-# ======================== АДМИНКА: КАРТЫ, ПРЕДЗАГРУЗКА КЛИЕНТОВ И ДОСТУПЫ ========================
+@dp.callback_query(F.data.startswith(("adm_topic_close:", "adm_topic_open:")))
+async def cb_admin_toggle_topic(callback: CallbackQuery, bot: Bot) -> None:
+    if not callback.from_user or not db.is_any_admin(callback.from_user.id) or not callback.data:
+        await safe_callback_answer(callback, "Недостаточно прав", show_alert=True)
+        return
+    action, uid_str = callback.data.split(":", maxsplit=1)
+    if not uid_str.isdigit():
+        return
+    uid = int(uid_str)
+    topic_info = db.get_any_user_topic(uid)
+    if not topic_info:
+        await safe_callback_answer(callback, "Топик клиента не найден", show_alert=True)
+        return
+    forum_id, thread_id = topic_info
+    try:
+        if action == "adm_topic_close":
+            await bot.close_forum_topic(chat_id=forum_id, message_thread_id=thread_id)
+            await safe_callback_answer(callback, "Топик закрыт")
+            if callback.message:
+                await callback.message.answer(
+                    f"🔒 Топик клиента <code>{uid}</code> закрыт.",
+                    parse_mode="HTML",
+                    reply_markup=_build_topic_header_keyboard(user_id=uid, is_closed=True),
+                )
+        else:
+            await bot.reopen_forum_topic(chat_id=forum_id, message_thread_id=thread_id)
+            await safe_callback_answer(callback, "Топик открыт")
+            if callback.message:
+                await callback.message.answer(
+                    f"🔓 Топик клиента <code>{uid}</code> снова открыт.",
+                    parse_mode="HTML",
+                    reply_markup=_build_topic_header_keyboard(user_id=uid, is_closed=False),
+                )
+    except Exception as exc:
+        await safe_callback_answer(callback, f"Ошибка: {exc}", show_alert=True)
+
+
+@dp.message(F.chat.type == "supergroup", F.message_thread_id)
+async def handle_forum_topic_admin_message(message: Message, bot: Bot) -> None:
+    if not message.from_user or message.from_user.is_bot:
+        return
+    if not db.is_any_admin(message.from_user.id):
+        return
+
+    forum_id = get_admin_forum_id()
+    if not forum_id or message.chat.id != forum_id:
+        return
+
+    thread_id = int(message.message_thread_id)
+    target_user_id = db.get_user_id_by_thread(forum_id=forum_id, thread_id=thread_id)
+    if not target_user_id:
+        return
+
+    if message.text and message.text.startswith("/"):
+        return
+
+    has_access = await is_user_in_vip_channel(bot=bot, user_id=target_user_id)
+    target_kb = get_main_reply_keyboard(target_user_id) if has_access else get_no_access_reply_keyboard()
+
+    try:
+        if message.text:
+            if _is_payment_card_message(message.text):
+                msg_id = await send_card_to_user(bot=bot, user_id=target_user_id, card_text=message.text)
+                manage_kb = _build_card_admin_keyboard(user_id=target_user_id, payment_msg_id=msg_id)
+                await message.reply(
+                    f"✅ Реквизиты отправлены клиенту (msg_id: <code>{msg_id}</code>).",
+                    parse_mode="HTML",
+                    reply_markup=manage_kb,
+                )
+                return
+
+            await send_single_system_message(
+                bot=bot,
+                user_id=target_user_id,
+                text=f"💬 <b>Сообщение от администратора:</b>\n{html.escape(message.text)}",
+                reply_markup=target_kb,
+                protect_content=True,
+            )
+            await message.reply("✅ Отправлено клиенту.")
+        elif message.photo:
+            await delete_previous_system_message(bot, target_user_id)
+            cap = (
+                f"💬 <b>Сообщение от администратора:</b>\n{html.escape(message.caption)}"
+                if message.caption
+                else "💬 <b>Сообщение от администратора:</b>"
+            )
+            sent = await bot.send_photo(
+                chat_id=target_user_id,
+                photo=message.photo[-1].file_id,
+                caption=cap,
+                parse_mode="HTML",
+                protect_content=True,
+                reply_markup=target_kb,
+            )
+            db.set_last_system_msg_id(target_user_id, sent.message_id)
+            await message.reply("✅ Фото отправлено клиенту.")
+        elif message.document:
+            await delete_previous_system_message(bot, target_user_id)
+            cap = (
+                f"💬 <b>Сообщение от администратора:</b>\n{html.escape(message.caption)}"
+                if message.caption
+                else "💬 <b>Сообщение от администратора:</b>"
+            )
+            sent = await bot.send_document(
+                chat_id=target_user_id,
+                document=message.document.file_id,
+                caption=cap,
+                parse_mode="HTML",
+                protect_content=True,
+                reply_markup=target_kb,
+            )
+            db.set_last_system_msg_id(target_user_id, sent.message_id)
+            await message.reply("✅ Файл отправлен клиенту.")
+    except Exception as exc:
+        await message.reply(f"⚠️ Не удалось доставить клиенту: {exc}")
+
+
+# ======================== АДМИНКА: КАРТЫ, ДОНАТЫ, КЛИЕНТЫ И ДОСТУПЫ ========================
 
 @dp.message(F.text == "⚙️ Шаблон карты")
 async def btn_card_template_start(message: Message, state: FSMContext) -> None:
@@ -1920,7 +2840,7 @@ async def btn_card_template_start(message: Message, state: FSMContext) -> None:
     await state.set_state(CardTemplateFSM.text)
     await message.answer(
         f"Текущий шаблон карты:\n<blockquote>{html.escape(current)}</blockquote>\n\n"
-        f"Введите новый текст реквизитов (номер карты, банк, сумма — номер карты автоматически оформится для копирования):",
+        f"Введите новый текст реквизитов:",
         parse_mode="HTML",
         reply_markup=get_cancel_keyboard(),
     )
@@ -1943,6 +2863,138 @@ async def fsm_card_template_save(message: Message, state: FSMContext) -> None:
     )
 
 
+@dp.message(F.text == "⚙️ Шаблон доната")
+async def btn_donate_template_start(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await message.answer("Нет прав. Сначала выполните «🔄 Перехват прав».")
+        return
+    current = get_saved_donate_template() or "не задан"
+    await state.set_state(DonateTemplateFSM.text)
+    await message.answer(
+        f"Текущий шаблон доната:\n<blockquote>{html.escape(current)}</blockquote>\n\n"
+        f"Введите новый текст реквизитов для доната:",
+        parse_mode="HTML",
+        reply_markup=get_cancel_keyboard(),
+    )
+
+
+@dp.message(DonateTemplateFSM.text)
+async def fsm_donate_template_save(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
+        return
+    text = (message.text or "").strip()
+    if not text:
+        await message.answer("Текст реквизитов для доната не может быть пустым.")
+        return
+    await state.clear()
+    set_saved_donate_template(text)
+    await message.answer(
+        "✅ Шаблон реквизитов для доната сохранён.",
+        reply_markup=get_main_reply_keyboard(message.from_user.id),
+    )
+
+
+@dp.message(F.chat.type == "private", F.text == "🎁 Донат", F.from_user.id.func(db.can_manage_catalog_and_access))
+async def btn_send_donate_start(message: Message, state: FSMContext) -> None:
+    if not message.from_user:
+        return
+    await state.set_state(SendDonateFSM.user_id)
+    await message.answer("Введите числовой Telegram ID пользователя, которому отправить донат:", reply_markup=get_cancel_keyboard())
+
+
+@dp.message(SendDonateFSM.user_id)
+async def fsm_send_donate_user_id(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
+        return
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
+        await message.answer("ID должен состоять только из цифр. Повторите ввод или нажмите «❌ Отмена».")
+        return
+    await state.update_data(target_user_id=int(raw))
+    await state.set_state(SendDonateFSM.donate_text)
+    await message.answer(
+        f"Введите реквизиты / текст доната для пользователя <code>{raw}</code> (или нажмите кнопку сохранённого доната):",
+        parse_mode="HTML",
+        reply_markup=get_donate_input_keyboard(),
+    )
+
+
+@dp.callback_query(F.data.startswith("adm_donate:"))
+async def cb_admin_send_donate_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not db.can_manage_catalog_and_access(callback.from_user.id) or not callback.data:
+        await safe_callback_answer(callback, "Нет активных прав", show_alert=True)
+        return
+    await safe_callback_answer(callback)
+    uid_str = callback.data.split(":", maxsplit=1)[1]
+    if not uid_str.isdigit():
+        return
+    await state.set_state(SendDonateFSM.donate_text)
+    await state.update_data(target_user_id=int(uid_str))
+    if callback.message:
+        cancel_kb = get_donate_input_keyboard() if callback.message.chat.type == "private" else None
+        await callback.message.answer(
+            f"Введите реквизиты / текст доната для пользователя <code>{uid_str}</code> (или выберите сохранённый донат):",
+            parse_mode="HTML",
+            reply_markup=cancel_kb,
+        )
+
+
+@dp.message(SendDonateFSM.donate_text)
+async def fsm_send_donate_finish(message: Message, state: FSMContext, bot: Bot) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
+        return
+
+    raw = (message.text or "").strip()
+    if raw == "🎁 Отправить сохранённый донат":
+        saved = get_saved_donate_template()
+        if not saved:
+            await message.answer("Сохранённый шаблон доната не найден. Введите текст реквизитов вручную.")
+            return
+        donate_text = saved
+    else:
+        if not raw:
+            await message.answer("Введите текст реквизитов для доната или нажмите «❌ Отмена».")
+            return
+        donate_text = raw
+
+    data = await state.get_data()
+    target_uid = int(data["target_user_id"])
+    await state.clear()
+
+    try:
+        msg_id = await send_donate_to_user(bot=bot, user_id=target_uid, donate_text=donate_text)
+        manage_kb = _build_card_admin_keyboard(user_id=target_uid, payment_msg_id=msg_id)
+        await message.answer(
+            f"✅ Реквизиты доната отправлены пользователю <code>{target_uid}</code> (msg_id: <code>{msg_id}</code>).",
+            parse_mode="HTML",
+            reply_markup=get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None,
+        )
+        await message.answer(
+            f"Управление донатом для <code>{target_uid}</code>:",
+            parse_mode="HTML",
+            reply_markup=manage_kb,
+        )
+        if message.chat.type == "private":
+            await send_to_user_topic(
+                bot=bot,
+                user_id=target_uid,
+                text=(
+                    f"🎁 <b>Администратор отправил клиенту реквизиты доната</b>\n"
+                    f"Сообщение в чате клиента: <code>{msg_id}</code>"
+                ),
+                reply_markup=manage_kb,
+            )
+    except Exception as exc:
+        await message.answer(
+            f"Не удалось отправить донат пользователю <code>{target_uid}</code>: {exc}",
+            parse_mode="HTML",
+            reply_markup=get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None,
+        )
+
+
 @dp.message(F.text == "💳 Отправить карту")
 async def btn_send_card_start(message: Message, state: FSMContext) -> None:
     if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
@@ -1954,6 +3006,9 @@ async def btn_send_card_start(message: Message, state: FSMContext) -> None:
 
 @dp.message(SendCardFSM.user_id)
 async def fsm_send_card_user_id(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
+        return
     raw = (message.text or "").strip()
     if not raw.isdigit():
         await message.answer("ID должен состоять только из цифр. Повторите ввод или нажмите «❌ Отмена».")
@@ -1979,10 +3034,11 @@ async def cb_admin_send_card_start(callback: CallbackQuery, state: FSMContext) -
     await state.set_state(SendCardFSM.card_text)
     await state.update_data(target_user_id=int(uid_str))
     if callback.message:
+        cancel_kb = get_card_input_keyboard() if callback.message.chat.type == "private" else None
         await callback.message.answer(
             f"Введите реквизиты карты / сумму для пользователя <code>{uid_str}</code> (или выберите сохранённую карту):",
             parse_mode="HTML",
-            reply_markup=get_card_input_keyboard(),
+            reply_markup=cancel_kb,
         )
 
 
@@ -2011,31 +3067,61 @@ async def fsm_send_card_finish(message: Message, state: FSMContext, bot: Bot) ->
 
     try:
         msg_id = await send_card_to_user(bot=bot, user_id=target_uid, card_text=card_text)
-        manage_kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="✅ Полный доступ + удалить карту", callback_data=f"adm_grant:{target_uid}"),
-                ],
-                [
-                    InlineKeyboardButton(text="🗑 Удалить сообщение с картой", callback_data=f"adm_del_card:{target_uid}"),
-                ],
-            ]
-        )
+        manage_kb = _build_card_admin_keyboard(user_id=target_uid, payment_msg_id=msg_id)
         await message.answer(
             f"✅ Реквизиты отправлены пользователю <code>{target_uid}</code> (msg_id: <code>{msg_id}</code>).",
             parse_mode="HTML",
-            reply_markup=get_main_reply_keyboard(message.from_user.id),
+            reply_markup=get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None,
         )
         await message.answer(
             f"Управление оплатой для <code>{target_uid}</code>:",
             parse_mode="HTML",
             reply_markup=manage_kb,
         )
+        if message.chat.type == "private":
+            await send_to_user_topic(
+                bot=bot,
+                user_id=target_uid,
+                text=(
+                    f"💳 <b>Администратор отправил клиенту реквизиты</b>\n"
+                    f"Сообщение в чате клиента: <code>{msg_id}</code>"
+                ),
+                reply_markup=manage_kb,
+            )
     except Exception as exc:
         await message.answer(
             f"Не удалось отправить карту пользователю <code>{target_uid}</code>: {exc}",
             parse_mode="HTML",
-            reply_markup=get_main_reply_keyboard(message.from_user.id),
+            reply_markup=get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None,
+        )
+
+
+@dp.message(Command("del_card"))
+async def cmd_admin_delete_card(message: Message, command: CommandObject, bot: Bot) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await message.answer("Недостаточно прав.")
+        return
+    parts = (command.args or "").strip().split()
+    if not parts or not parts[0].isdigit():
+        await message.answer("Формат: <code>/del_card user_id [msg_id]</code>", parse_mode="HTML")
+        return
+
+    uid = int(parts[0])
+    exact_msg_id = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else db.get_last_payment_msg_id(uid)
+    if not exact_msg_id:
+        await message.answer(f"У клиента <code>{uid}</code> нет сохранённого сообщения с картой.", parse_mode="HTML")
+        return
+
+    deleted = await delete_payment_message_by_id(bot=bot, user_id=uid, message_id=exact_msg_id)
+    if deleted:
+        await message.answer(
+            f"🗑 Сообщение с картой <code>{exact_msg_id}</code> удалено у клиента <code>{uid}</code>.",
+            parse_mode="HTML",
+        )
+    else:
+        await message.answer(
+            f"⚠️ Не удалось удалить сообщение <code>{exact_msg_id}</code> у клиента <code>{uid}</code> (возможно, уже удалено или прошло >48ч).",
+            parse_mode="HTML",
         )
 
 
@@ -2044,17 +3130,37 @@ async def cb_admin_delete_card(callback: CallbackQuery, bot: Bot) -> None:
     if not callback.from_user or not db.can_manage_catalog_and_access(callback.from_user.id) or not callback.data:
         await safe_callback_answer(callback, "Недостаточно прав", show_alert=True)
         return
-    uid_str = callback.data.split(":", maxsplit=1)[1]
-    if not uid_str.isdigit():
+    parts = callback.data.split(":")
+    if len(parts) < 2 or not parts[1].isdigit():
+        await safe_callback_answer(callback, "Некорректный ID клиента", show_alert=True)
         return
-    uid = int(uid_str)
-    deleted = await delete_payment_message_for_user(bot=bot, user_id=uid)
+    uid = int(parts[1])
+    exact_msg_id = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else db.get_last_payment_msg_id(uid)
+    if not exact_msg_id:
+        await safe_callback_answer(callback, "У клиента нет сохранённого сообщения с картой", show_alert=True)
+        return
+
+    deleted = await delete_payment_message_by_id(bot=bot, user_id=uid, message_id=exact_msg_id)
     if deleted:
-        await safe_callback_answer(callback, "Сообщение с картой удалено", show_alert=True)
+        await safe_callback_answer(callback, "Сообщение удалено у клиента", show_alert=True)
         if callback.message:
-            await callback.message.answer(f"🗑 Сообщение с картой удалено из чата пользователя <code>{uid}</code>.", parse_mode="HTML")
+            markup = callback.message.reply_markup
+            if markup and markup.inline_keyboard:
+                kept_rows = []
+                for row in markup.inline_keyboard:
+                    kept = [btn for btn in row if not (btn.callback_data or "").startswith("adm_del_card:")]
+                    if kept:
+                        kept_rows.append(kept)
+                with contextlib.suppress(Exception):
+                    await callback.message.edit_reply_markup(
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=kept_rows) if kept_rows else None
+                    )
+            await callback.message.answer(
+                f"🗑 Сообщение <code>{exact_msg_id}</code> удалено из чата клиента <code>{uid}</code>.",
+                parse_mode="HTML",
+            )
     else:
-        await safe_callback_answer(callback, "Не удалось удалить (уже удалено или истекло 48ч)", show_alert=True)
+        await safe_callback_answer(callback, "Не удалось удалить: сообщение уже удалено или истекло время", show_alert=True)
 
 
 async def _grant_full_and_cleanup_card(bot: Bot, uid: int) -> tuple[bool, bool]:
@@ -2066,6 +3172,13 @@ async def _grant_full_and_cleanup_card(bot: Bot, uid: int) -> tuple[bool, bool]:
         clear_payment=True,
         clear_catalog=False,
     )
+    with contextlib.suppress(Exception):
+        await bot.send_message(
+            chat_id=uid,
+            text="✅ Полный доступ открыт. Главное меню активировано:",
+            reply_markup=get_main_reply_keyboard(uid),
+            protect_content=True,
+        )
     window_updated = await refresh_user_active_profile_window(bot=bot, user_id=uid)
     return card_deleted, window_updated
 
@@ -2087,8 +3200,6 @@ async def _grant_single_and_cleanup_card(bot: Bot, uid: int, profile_id: int) ->
     return card_deleted, window_updated
 
 
-# --- Предварительное добавление уже купивших клиентов ---
-
 async def _process_prepaid_tokens(bot: Bot, tokens: list[str]) -> list[str]:
     report_lines: list[str] = []
     for tok in tokens:
@@ -2105,7 +3216,7 @@ async def _process_prepaid_tokens(bot: Bot, tokens: list[str]) -> list[str]:
             report_lines.append(f"✅ {label} — добавлен и открыт полный доступ")
         elif uname:
             db.add_pending_vip_username(username=uname, full_access=True)
-            report_lines.append(f"🕒 <code>@{uname}</code> — внесён в VIP-список (полный доступ активируется при первом входе)")
+            report_lines.append(f"🕒 <code>@{uname}</code> — внесён в список (полный доступ активируется при первом входе)")
         else:
             report_lines.append(f"⚠️ <code>{html.escape(tok)}</code> — не распознан (нужен ID или @username)")
     return report_lines
@@ -2126,27 +3237,21 @@ async def btn_add_prepaid_client_start(
     if command and command.args and bot:
         tokens = [t.strip() for t in re.split(r"[\s,;]+", command.args) if t.strip()]
         lines = await _process_prepaid_tokens(bot=bot, tokens=tokens)
-        await message.answer(
-            "\n".join(lines),
-            parse_mode="HTML",
-            reply_markup=get_main_reply_keyboard(message.from_user.id),
-        )
+        kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
+        await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=kb)
         return
 
     if state:
         await state.set_state(AccessManageFSM.add_prepaid_client)
     pending = db.get_pending_vip_list()
     pending_note = f"\n\n<i>Сейчас в листе ожидания по @username: {len(pending)} чел.</i>" if pending else ""
+    cancel_kb = get_cancel_keyboard() if message.chat.type == "private" else None
     await message.answer(
         "➕ <b>Добавление клиента, который уже купил продукт</b>\n\n"
-        "Отправьте любым удобным способом:\n"
-        "• Числовой <b>Telegram ID</b> (например: <code>123456789</code>)\n"
-        "• <b>@username</b> или ссылку <code>https://t.me/username</code>\n"
-        "• <b>Перешлите сюда любое сообщение</b> от клиента\n"
-        "• Или вставьте сразу <b>список ID / @username</b> (по одному на строку) — бот добавит всех разом."
+        "Отправьте числовой <b>Telegram ID</b>, <b>@username</b>, <b>список</b> или <b>перешлите сообщение</b> от клиента."
         f"{pending_note}",
         parse_mode="HTML",
-        reply_markup=get_cancel_keyboard(),
+        reply_markup=cancel_kb,
     )
 
 
@@ -2155,6 +3260,8 @@ async def fsm_add_prepaid_client_finish(message: Message, state: FSMContext, bot
     if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
         await state.clear()
         return
+
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
 
     if message.forward_from:
         f_user = message.forward_from
@@ -2170,13 +3277,13 @@ async def fsm_add_prepaid_client_finish(message: Message, state: FSMContext, bot
         await message.answer(
             f"✅ Клиент <code>{f_user.id}</code>{nick} добавлен по пересланному сообщению — полный доступ открыт.",
             parse_mode="HTML",
-            reply_markup=get_main_reply_keyboard(message.from_user.id),
+            reply_markup=kb,
         )
         return
 
     if message.forward_sender_name:
         await message.answer(
-            f"⚠️ У пользователя <b>{html.escape(message.forward_sender_name)}</b> скрыта пересылка аккаунта настройками приватности.\n"
+            f"⚠️ У пользователя <b>{html.escape(message.forward_sender_name)}</b> скрыта пересылка аккаунта.\n"
             f"Введите его числовой ID или <code>@username</code> вручную (или нажмите «❌ Отмена»).",
             parse_mode="HTML",
         )
@@ -2194,11 +3301,7 @@ async def fsm_add_prepaid_client_finish(message: Message, state: FSMContext, bot
 
     await state.clear()
     lines = await _process_prepaid_tokens(bot=bot, tokens=tokens)
-    await message.answer(
-        "\n".join(lines),
-        parse_mode="HTML",
-        reply_markup=get_main_reply_keyboard(message.from_user.id),
-    )
+    await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=kb)
 
 
 @dp.callback_query(F.data.startswith("adm_grant:"))
@@ -2210,6 +3313,9 @@ async def cb_quick_grant_full(callback: CallbackQuery, bot: Bot) -> None:
     if not uid_str.isdigit():
         return
     uid = int(uid_str)
+    if db.has_full_access(uid):
+        await safe_callback_answer(callback, "У клиента уже открыт полный доступ", show_alert=True)
+        return
     await safe_callback_answer(callback, f"Выдаём доступ: {uid}...")
     card_deleted, window_updated = await _grant_full_and_cleanup_card(bot=bot, uid=uid)
     extra = []
@@ -2222,6 +3328,148 @@ async def cb_quick_grant_full(callback: CallbackQuery, bot: Bot) -> None:
         await callback.message.answer(f"⭐️ Полный доступ выдан пользователю <code>{uid}</code>{suffix}.", parse_mode="HTML")
 
 
+@dp.callback_query(F.data.startswith("adm_revoke:"))
+async def cb_quick_revoke_full(callback: CallbackQuery, bot: Bot) -> None:
+    if not callback.from_user or not db.can_manage_catalog_and_access(callback.from_user.id) or not callback.data:
+        await safe_callback_answer(callback, "Нет активных прав", show_alert=True)
+        return
+    uid_str = callback.data.split(":", maxsplit=1)[1]
+    if not uid_str.isdigit():
+        return
+    uid = int(uid_str)
+    await safe_callback_answer(callback, f"Снимаем доступ: {uid}...")
+    db.set_full_access(uid, False)
+    with contextlib.suppress(Exception):
+        has_access = await is_user_in_vip_channel(bot=bot, user_id=uid)
+        await bot.send_message(
+            chat_id=uid,
+            text="⛔ Полный доступ снят.",
+            reply_markup=get_main_reply_keyboard(uid) if has_access else get_no_access_reply_keyboard(),
+            protect_content=True,
+        )
+    await refresh_user_active_profile_window(bot=bot, user_id=uid)
+    if callback.message:
+        await callback.message.answer(f"⛔ Полный доступ снят с пользователя <code>{uid}</code>.", parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("adm_hist:"))
+async def cb_quick_user_history(callback: CallbackQuery) -> None:
+    if not callback.from_user or not db.is_any_admin(callback.from_user.id) or not callback.data:
+        await safe_callback_answer(callback, "Недостаточно прав", show_alert=True)
+        return
+    uid_str = callback.data.split(":", maxsplit=1)[1]
+    if not uid_str.isdigit():
+        return
+    uid = int(uid_str)
+    await safe_callback_answer(callback)
+    rows = db.get_username_history(uid)
+    if not rows:
+        if callback.message:
+            await callback.message.answer(f"По <code>{uid}</code> смен ника не зафиксировано.", parse_mode="HTML")
+        return
+    lines = [f"🕵️‍♂️ <b>История изменений для <code>{uid}</code>:</b>\n"]
+    for r in rows:
+        lines.append(
+            f"• <i>{r['changed_at']}</i>\n"
+            f"  Ник: @{r['old_username'] or '—'} → @{r['new_username'] or '—'}\n"
+            f"  Имя: {r['old_name'] or '—'} → {r['new_name'] or '—'}"
+        )
+    if callback.message:
+        await callback.message.answer("\n".join(lines), parse_mode="HTML")
+
+
+async def _send_user_activity_report(target_message: Message, user_id: int, limit: int = 20) -> None:
+    rows = db.get_user_activity(user_id=user_id, limit=limit)
+    if not rows:
+        await target_message.answer(f"По пользователю <code>{user_id}</code> записей в журнале действий пока нет.", parse_mode="HTML")
+        return
+    lines = [f"📜 <b>Последние действия клиента <code>{user_id}</code>:</b>\n"]
+    for r in rows:
+        lines.append(f"• <i>{html.escape(str(r['created_at']))}</i> — {html.escape(str(r['action']))}")
+    await target_message.answer("\n".join(lines), parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("adm_act:"))
+async def cb_quick_user_activity(callback: CallbackQuery) -> None:
+    if not callback.from_user or not db.is_any_admin(callback.from_user.id) or not callback.data:
+        await safe_callback_answer(callback, "Недостаточно прав", show_alert=True)
+        return
+    uid_str = callback.data.split(":", maxsplit=1)[1]
+    if not uid_str.isdigit():
+        return
+    await safe_callback_answer(callback)
+    if callback.message:
+        await _send_user_activity_report(callback.message, user_id=int(uid_str), limit=20)
+
+
+@dp.message(Command("activity"))
+async def cmd_user_activity(message: Message, command: CommandObject) -> None:
+    if not message.from_user or not db.is_any_admin(message.from_user.id):
+        return
+    arg = (command.args or "").strip()
+    if not arg:
+        rows = db.get_recent_activity(limit=25)
+        if not rows:
+            await message.answer("Журнал действий пуст.")
+            return
+        lines = ["📜 <b>Последние действия пользователей:</b>\n"]
+        for r in rows:
+            nick = f"@{r['username']}" if r.get("username") else (r.get("first_name") or "—")
+            lines.append(
+                f"• <i>{html.escape(str(r['created_at']))}</i> | <code>{r['user_id']}</code> ({html.escape(str(nick))}) — {html.escape(str(r['action']))}"
+            )
+        await message.answer("\n".join(lines), parse_mode="HTML")
+        return
+
+    if not arg.isdigit():
+        await message.answer("Формат: <code>/activity</code> или <code>/activity user_id</code>", parse_mode="HTML")
+        return
+    await _send_user_activity_report(message, user_id=int(arg), limit=25)
+
+
+@dp.message(F.text == "📜 Журнал действий")
+async def btn_user_activity_start(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not db.is_any_admin(message.from_user.id):
+        return
+    await state.set_state(UserActivityFSM.user_id)
+    cancel_kb = get_cancel_keyboard() if message.chat.type == "private" else None
+    await message.answer(
+        "Введите числовой Telegram ID клиента (или <code>0</code> для общих последних событий):",
+        parse_mode="HTML",
+        reply_markup=cancel_kb,
+    )
+
+
+@dp.message(UserActivityFSM.user_id)
+async def fsm_user_activity_show(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not db.is_any_admin(message.from_user.id):
+        await state.clear()
+        return
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
+        await message.answer("Введите числовой ID клиента или <code>0</code>.", parse_mode="HTML")
+        return
+    uid = int(raw)
+    await state.clear()
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
+    if uid == 0:
+        rows = db.get_recent_activity(limit=25)
+        if not rows:
+            await message.answer("Журнал действий пуст.", reply_markup=kb)
+            return
+        lines = ["📜 <b>Последние действия пользователей:</b>\n"]
+        for r in rows:
+            nick = f"@{r['username']}" if r.get("username") else (r.get("first_name") or "—")
+            lines.append(
+                f"• <i>{html.escape(str(r['created_at']))}</i> | <code>{r['user_id']}</code> ({html.escape(str(nick))}) — {html.escape(str(r['action']))}"
+            )
+        await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=kb)
+        return
+
+    await _send_user_activity_report(message, user_id=uid, limit=25)
+    await message.answer("Готово.", reply_markup=kb)
+
+
 @dp.callback_query(F.data.startswith("adm_contact_one:"))
 async def cb_quick_grant_contact_one(callback: CallbackQuery, bot: Bot) -> None:
     if not callback.from_user or not db.can_manage_catalog_and_access(callback.from_user.id) or not callback.data:
@@ -2232,6 +3480,9 @@ async def cb_quick_grant_contact_one(callback: CallbackQuery, bot: Bot) -> None:
         return
     uid = int(parts[1])
     pid = int(parts[2])
+    if db.can_view_contact(uid, pid):
+        await safe_callback_answer(callback, f"Контакт #{pid} уже открыт клиенту", show_alert=True)
+        return
     await safe_callback_answer(callback, f"Открываем контакт #{pid}...")
     card_deleted, window_updated = await _grant_single_and_cleanup_card(bot=bot, uid=uid, profile_id=pid)
     extra = []
@@ -2253,10 +3504,11 @@ async def btn_grant_full_start(message: Message, state: FSMContext) -> None:
         await message.answer("Нет прав. Сначала выполните «🔄 Перехват прав».")
         return
     await state.set_state(AccessManageFSM.grant_full_user_id)
+    cancel_kb = get_cancel_keyboard() if message.chat.type == "private" else None
     await message.answer(
         "Введите числовой Telegram ID или <code>@username</code> пользователя (или перешлите его сообщение):",
         parse_mode="HTML",
-        reply_markup=get_cancel_keyboard(),
+        reply_markup=cancel_kb,
     )
 
 
@@ -2265,6 +3517,8 @@ async def fsm_grant_full_finish(message: Message, state: FSMContext, bot: Bot) -
     if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
         await state.clear()
         return
+
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
 
     if message.forward_from:
         uid = message.forward_from.id
@@ -2280,7 +3534,7 @@ async def fsm_grant_full_finish(message: Message, state: FSMContext, bot: Bot) -
         await message.answer(
             f"⭐️ Полный доступ выдан пользователю <code>{uid}</code>{extra}.",
             parse_mode="HTML",
-            reply_markup=get_main_reply_keyboard(message.from_user.id),
+            reply_markup=kb,
         )
         return
 
@@ -2291,11 +3545,7 @@ async def fsm_grant_full_finish(message: Message, state: FSMContext, bot: Bot) -
 
     await state.clear()
     lines = await _process_prepaid_tokens(bot=bot, tokens=[raw])
-    await message.answer(
-        "\n".join(lines),
-        parse_mode="HTML",
-        reply_markup=get_main_reply_keyboard(message.from_user.id),
-    )
+    await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=kb)
 
 
 @dp.message(F.text == "⛔ Снять полный доступ")
@@ -2304,7 +3554,12 @@ async def btn_revoke_full_start(message: Message, state: FSMContext) -> None:
         await message.answer("Нет прав. Сначала выполните «🔄 Перехват прав».")
         return
     await state.set_state(AccessManageFSM.revoke_full_user_id)
-    await message.answer("Введите числовой Telegram ID или <code>@username</code> пользователя для снятия полного доступа:", parse_mode="HTML", reply_markup=get_cancel_keyboard())
+    cancel_kb = get_cancel_keyboard() if message.chat.type == "private" else None
+    await message.answer(
+        "Введите числовой Telegram ID или <code>@username</code> пользователя для снятия полного доступа:",
+        parse_mode="HTML",
+        reply_markup=cancel_kb,
+    )
 
 
 @dp.message(AccessManageFSM.revoke_full_user_id)
@@ -2319,13 +3574,18 @@ async def fsm_revoke_full_finish(message: Message, state: FSMContext, bot: Bot) 
         return
     await state.clear()
     db.set_full_access(uid, False)
+    with contextlib.suppress(Exception):
+        has_access = await is_user_in_vip_channel(bot=bot, user_id=uid)
+        await bot.send_message(
+            chat_id=uid,
+            text="⛔ Полный доступ снят.",
+            reply_markup=get_main_reply_keyboard(uid) if has_access else get_no_access_reply_keyboard(),
+            protect_content=True,
+        )
     await refresh_user_active_profile_window(bot=bot, user_id=uid)
     label = f"<code>{uid}</code>" + (f" (@{uname})" if uname else "")
-    await message.answer(
-        f"⛔ Полный доступ снят с пользователя {label}.",
-        parse_mode="HTML",
-        reply_markup=get_main_reply_keyboard(message.from_user.id),
-    )
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
+    await message.answer(f"⛔ Полный доступ снят с пользователя {label}.", parse_mode="HTML", reply_markup=kb)
 
 
 @dp.message(F.text == "🔓 Открыть 1 анкету")
@@ -2334,11 +3594,12 @@ async def btn_grant_single_start(message: Message, state: FSMContext) -> None:
         await message.answer("Нет прав. Сначала выполните «🔄 Перехват прав».")
         return
     await state.set_state(AccessManageFSM.grant_single)
+    cancel_kb = get_cancel_keyboard() if message.chat.type == "private" else None
     await message.answer(
         "Введите через пробел <code>ID_или_@username номер_анкеты</code>\n"
         "Например: <code>123456789 42</code> или <code>@client_nick 42</code>",
         parse_mode="HTML",
-        reply_markup=get_cancel_keyboard(),
+        reply_markup=cancel_kb,
     )
 
 
@@ -2355,29 +3616,23 @@ async def fsm_grant_single_finish(message: Message, state: FSMContext, bot: Bot)
     pid = int(parts[1].lstrip("#"))
     uid, uname, fname = await resolve_user_identifier(bot=bot, raw_token=parts[0])
     await state.clear()
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
 
     if uid:
         db.register_prepaid_user(user_id=uid, username=uname, first_name=fname, full_access=False, profile_id=pid)
         card_deleted, window_updated = await _grant_single_and_cleanup_card(bot=bot, uid=uid, profile_id=pid)
         extra = " (карта и системные сообщения очищены, контакт открыт)" if (card_deleted or window_updated) else ""
         label = f"<code>{uid}</code>" + (f" (@{uname})" if uname else "")
-        await message.answer(
-            f"🔓 Контакт анкеты <b>#{pid}</b> открыт для {label}{extra}.",
-            parse_mode="HTML",
-            reply_markup=get_main_reply_keyboard(message.from_user.id),
-        )
+        await message.answer(f"🔓 Контакт анкеты <b>#{pid}</b> открыт для {label}{extra}.", parse_mode="HTML", reply_markup=kb)
     elif uname:
         db.add_pending_vip_username(username=uname, full_access=False, profile_id=pid)
         await message.answer(
             f"🕒 Контакт анкеты <b>#{pid}</b> привязан к <code>@{uname}</code> (откроется сразу при входе в бота).",
             parse_mode="HTML",
-            reply_markup=get_main_reply_keyboard(message.from_user.id),
+            reply_markup=kb,
         )
     else:
-        await message.answer(
-            "Не удалось распознать ID или @username.",
-            reply_markup=get_main_reply_keyboard(message.from_user.id),
-        )
+        await message.answer("Не удалось распознать ID или @username.", reply_markup=kb)
 
 
 @dp.message(F.text == "🔒 Закрыть 1 анкету")
@@ -2386,10 +3641,11 @@ async def btn_revoke_single_start(message: Message, state: FSMContext) -> None:
         await message.answer("Нет прав. Сначала выполните «🔄 Перехват прав».")
         return
     await state.set_state(AccessManageFSM.revoke_single)
+    cancel_kb = get_cancel_keyboard() if message.chat.type == "private" else None
     await message.answer(
         "Введите через пробел <code>ID_или_@username номер_анкеты</code>\nНапример: <code>123456789 42</code>",
         parse_mode="HTML",
-        reply_markup=get_cancel_keyboard(),
+        reply_markup=cancel_kb,
     )
 
 
@@ -2410,14 +3666,11 @@ async def fsm_revoke_single_finish(message: Message, state: FSMContext, bot: Bot
     await state.clear()
     db.revoke_single_profile_contact(uid, pid)
     await refresh_user_active_profile_window(bot=bot, user_id=uid, priority_profile_id=pid)
-    await message.answer(
-        f"🔒 Доступ к анкете <b>#{pid}</b> закрыт для <code>{uid}</code>.",
-        parse_mode="HTML",
-        reply_markup=get_main_reply_keyboard(message.from_user.id),
-    )
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
+    await message.answer(f"🔒 Доступ к анкете <b>#{pid}</b> закрыт для <code>{uid}</code>.", parse_mode="HTML", reply_markup=kb)
 
 
-# ======================== ПОЛЬЗОВАТЕЛИ, ИСТОРИЯ НИКОВ, СТАТУС, БЭКАП И СБРОС ========================
+# ======================== ПОЛЬЗОВАТЕЛИ, ИСТОРИЯ, СТАТУС, АУДИТ И БЭКАП ========================
 
 @dp.message(F.text == "👥 Пользователи")
 @dp.message(Command("users"))
@@ -2426,8 +3679,9 @@ async def cmd_users(message: Message) -> None:
         return
     users = db.list_users(limit=30)
     pending = db.get_pending_vip_list()
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
     if not users and not pending:
-        await message.answer("Пользователей пока нет.", reply_markup=get_main_reply_keyboard(message.from_user.id))
+        await message.answer("Пользователей пока нет.", reply_markup=kb)
         return
     lines = ["<b>Последние пользователи (⭐️ полный / 🔓 точечных анкет):</b>"]
     for u in users:
@@ -2439,7 +3693,7 @@ async def cmd_users(message: Message) -> None:
         for p in pending[:15]:
             mode_txt = "⭐️ полный" if p["full_access"] else f"🔓 анкеты: {p['profile_ids']}"
             lines.append(f"• <code>@{p['username']}</code> — {mode_txt}")
-    await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=get_main_reply_keyboard(message.from_user.id))
+    await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=kb)
 
 
 @dp.message(F.text == "🕵️‍♂️ История ников")
@@ -2447,7 +3701,11 @@ async def btn_user_history_start(message: Message, state: FSMContext) -> None:
     if not message.from_user or not db.is_any_admin(message.from_user.id):
         return
     await state.set_state(UserHistoryFSM.user_id)
-    await message.answer("Введите числовой Telegram ID пользователя для проверки истории ников:", reply_markup=get_cancel_keyboard())
+    cancel_kb = get_cancel_keyboard() if message.chat.type == "private" else None
+    await message.answer(
+        "Введите числовой Telegram ID пользователя для проверки истории ников:",
+        reply_markup=cancel_kb,
+    )
 
 
 @dp.message(UserHistoryFSM.user_id)
@@ -2461,14 +3719,11 @@ async def fsm_user_history_show(message: Message, state: FSMContext) -> None:
         return
     uid = int(raw)
     await state.clear()
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
 
     rows = db.get_username_history(uid)
     if not rows:
-        await message.answer(
-            f"По <code>{uid}</code> смен ника не зафиксировано.",
-            parse_mode="HTML",
-            reply_markup=get_main_reply_keyboard(message.from_user.id),
-        )
+        await message.answer(f"По <code>{uid}</code> смен ника не зафиксировано.", parse_mode="HTML", reply_markup=kb)
         return
 
     lines = [f"🕵️‍♂️ <b>История изменений для <code>{uid}</code>:</b>\n"]
@@ -2478,7 +3733,45 @@ async def fsm_user_history_show(message: Message, state: FSMContext) -> None:
             f"  Ник: @{r['old_username'] or '—'} → @{r['new_username'] or '—'}\n"
             f"  Имя: {r['old_name'] or '—'} → {r['new_name'] or '—'}"
         )
-    await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=get_main_reply_keyboard(message.from_user.id))
+    await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=kb)
+
+
+async def _send_profiles_audit(target_message: Message) -> None:
+    bad = db.get_problematic_profiles(limit=30)
+    if not bad:
+        await target_message.answer("✅ Проблемных анкет не найдено: у всех есть фото в БД и заполненный контакт.")
+        return
+    lines = [f"🛠 <b>Анкеты, требующие внимания ({len(bad)}):</b>\n"]
+    for p in bad:
+        problems: list[str] = []
+        if not p.get("has_photo_blob"):
+            problems.append("нет копии фото в БД")
+        raw_link = str(p.get("tg_link") or "").strip()
+        if not raw_link or raw_link in {"https://t.me/", "tg://user?id="}:
+            problems.append("пустой контакт")
+        lines.append(
+            f"• <b>#{p['id']}</b> — {html.escape(str(p['name']))} ({html.escape(str(p['city']))}): "
+            f"<b>{', '.join(problems)}</b>"
+        )
+    await target_message.answer("\n".join(lines), parse_mode="HTML")
+
+
+@dp.message(F.text == "🛠 Аудит анкет")
+@dp.message(Command("audit"))
+async def cmd_profiles_audit(message: Message) -> None:
+    if not message.from_user or not db.is_any_admin(message.from_user.id):
+        return
+    await _send_profiles_audit(message)
+
+
+@dp.callback_query(F.data == "stats:audit")
+async def cb_stats_audit(callback: CallbackQuery) -> None:
+    if not callback.from_user or not db.is_any_admin(callback.from_user.id):
+        await safe_callback_answer(callback, "Недостаточно прав", show_alert=True)
+        return
+    await safe_callback_answer(callback)
+    if callback.message:
+        await _send_profiles_audit(callback.message)
 
 
 @dp.message(F.text == "📊 Статус")
@@ -2488,21 +3781,53 @@ async def btn_status(message: Message) -> None:
     stats = db.get_stats()
     active_id = db.get_active_admin_id()
     vip_id = get_vip_channel_id()
-    worker_status = "включён (при наличии сессии)" if (TG_API_ID_RAW.isdigit() and TG_API_HASH) else "выключен"
+    forum_id = get_admin_forum_id()
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
     await message.answer(
         f"📊 <b>Состояние системы</b>\n\n"
         f"Основной админ: <code>{PRIMARY_ADMIN_ID}</code>\n"
         f"Резервный админ: <code>{BACKUP_ADMIN_ID}</code>\n"
         f"Активный главный админ: <code>{active_id}</code>\n"
-        f"VIP-канал (проверка входа): <code>{vip_id or 'НЕ ПРИВЯЗАН'}</code>\n"
-        f"Воркер ников: <b>{worker_status}</b>\n\n"
-        f"Анкет в каталоге: <b>{stats['profiles_total']}</b>\n"
+        f"Проверка по каналу: <code>{vip_id or 'отключена'}</code>\n"
+        f"Форум топиков: <code>{forum_id or 'НЕ ПРИВЯЗАН'}</code> (топиков: <b>{stats['topics_total']}</b>)\n\n"
+        f"Анкет в каталоге: <b>{stats['profiles_total']}</b> (фото в БД: <b>{stats['profiles_with_photo_blob']}</b>)\n"
         f"Пользователей всего: <b>{stats['users_total']}</b> (полный доступ: <b>{stats['users_full']}</b> | разовых контактов: <b>{stats['single_unlocks']}</b> | ждут входа: <b>{stats['pending_vip']}</b>)\n"
-        f"Всего просмотров анкет: <b>{stats['views_total']}</b>",
+        f"Просмотров: <b>{stats['views_total']}</b> | Записей в журнале: <b>{stats['actions_total']}</b> | В избранном: <b>{stats['favorites_total']}</b>",
         parse_mode="HTML",
-        reply_markup=get_main_reply_keyboard(message.from_user.id),
+        reply_markup=kb,
     )
     await message.answer("Выберите аналитический срез:", reply_markup=build_stats_keyboard())
+
+
+@dp.message(F.text == "📦 Бэкап фото в БД")
+@dp.message(Command("sync_photos"))
+async def cmd_sync_photos_to_db(message: Message, bot: Bot) -> None:
+    if not message.from_user or not db.is_any_admin(message.from_user.id):
+        return
+    items, total = db.list_profiles_compact(limit=1000, offset=0)
+    missing = [p for p in items if not p.get("has_photo_blob")]
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
+    if not missing:
+        await message.answer(f"✅ Все <b>{total}</b> анкет уже имеют копии фотографий в БД.", parse_mode="HTML", reply_markup=kb)
+        return
+
+    status_msg = await message.answer(f"⏳ Сохраняю фотографии в БД для {len(missing)} анкет...")
+    saved_ok = 0
+    failed_ids: list[int] = []
+    for p in missing:
+        pid = int(p["id"])
+        full_prof = db.get_profile_by_id(pid)
+        if not full_prof:
+            continue
+        compressed = await download_and_compress_tg_photo(bot=bot, file_id=full_prof["photo_file_id"])
+        if compressed:
+            db.update_profile(pid, photo_bytes=compressed)
+            saved_ok += 1
+        else:
+            failed_ids.append(pid)
+
+    fail_note = f"\n⚠️ Не удалось скачать (истёк file_id): {', '.join('#' + str(x) for x in failed_ids)}" if failed_ids else ""
+    await status_msg.edit_text(f"✅ Готово! Сохранено в БД: <b>{saved_ok}</b> из <b>{len(missing)}</b>.{fail_note}", parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("stats:by_profile:"))
@@ -2600,9 +3925,10 @@ async def cb_stats_viewers_prompt(callback: CallbackQuery, state: FSMContext) ->
     await safe_callback_answer(callback)
     await state.set_state(ProfileViewersFSM.profile_id)
     if callback.message:
+        cancel_kb = get_cancel_keyboard() if callback.message.chat.type == "private" else None
         await callback.message.answer(
             "Введите номер анкеты, чтобы посмотреть кто её открывал:",
-            reply_markup=get_cancel_keyboard(),
+            reply_markup=cancel_kb,
         )
 
 
@@ -2619,12 +3945,9 @@ async def fsm_stats_viewers_show(message: Message, state: FSMContext) -> None:
     pid = int(raw)
     summary = db.get_profile_views_summary(pid)
     viewers = db.get_profile_viewers(pid, limit=25)
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
     if not viewers:
-        await message.answer(
-            f"По анкете <b>#{pid}</b> просмотров пока нет (всего: <b>0</b>).",
-            parse_mode="HTML",
-            reply_markup=get_main_reply_keyboard(message.from_user.id),
-        )
+        await message.answer(f"По анкете <b>#{pid}</b> просмотров пока нет (всего: <b>0</b>).", parse_mode="HTML", reply_markup=kb)
         return
     lines = [
         f"👁 <b>Анкета #{pid} — всего просмотров: {summary['total_views']}</b> (уникальных: {summary['unique_users']}):\n"
@@ -2632,11 +3955,7 @@ async def fsm_stats_viewers_show(message: Message, state: FSMContext) -> None:
     for v in viewers:
         nick = f"@{v['username']}" if v.get("username") else (v.get("first_name") or "—")
         lines.append(f"• <code>{v['user_id']}</code> ({nick}) — <b>{v['cnt']}</b> раз")
-    await message.answer(
-        "\n".join(lines),
-        parse_mode="HTML",
-        reply_markup=get_main_reply_keyboard(message.from_user.id),
-    )
+    await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=kb)
 
 
 @dp.callback_query(F.data == "stats:activity")
@@ -2670,11 +3989,12 @@ async def cmd_backup_now(message: Message) -> None:
     if not message.from_user or not db.is_any_admin(message.from_user.id):
         return
     path = await asyncio.to_thread(db.create_backup, BACKUP_DIR)
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
     await message.answer_document(
         document=FSInputFile(path),
-        caption=f"💾 Снапшот базы создан: <code>{os.path.basename(path)}</code>",
+        caption=f"💾 Снапшот базы (включая фото и топики) создан: <code>{os.path.basename(path)}</code>",
         parse_mode="HTML",
-        reply_markup=get_main_reply_keyboard(message.from_user.id),
+        reply_markup=kb,
     )
 
 
@@ -2691,7 +4011,7 @@ async def cmd_reset_db_ask(message: Message) -> None:
         ]
     )
     await message.answer(
-        "⚠️ <b>Внимание!</b> Будут безвозвратно удалены все анкеты, пользователи, выданные доступы, статистика просмотров и шаблон карты.\n\nПодтвердить очистку?",
+        "⚠️ <b>Внимание!</b> Будут безвозвратно удалены все анкеты, фото, пользователи, выданные доступы, избранное, журнал действий и статистика.\n\nПодтвердить очистку?",
         parse_mode="HTML",
         reply_markup=kb,
     )
@@ -2707,20 +4027,18 @@ async def cb_reset_db_confirm(callback: CallbackQuery) -> None:
     db.reset_all_data()
     await safe_callback_answer(callback, "База очищена", show_alert=True)
     if callback.message:
-        await callback.message.edit_text(
-            "💥 База данных полностью очищена (анкеты, пользователи, доступы и просмотры удалены).",
-            parse_mode="HTML",
-        )
+        await callback.message.edit_text("💥 База данных полностью очищена.", parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "reset_db:cancel")
 async def cb_reset_db_cancel(callback: CallbackQuery) -> None:
+    if not callback.from_user or callback.from_user.id != PRIMARY_ADMIN_ID:
+        await safe_callback_answer(callback, "Доступно только главному админу", show_alert=True)
+        return
     await safe_callback_answer(callback, "Отменено")
     if callback.message:
-        try:
+        with contextlib.suppress(Exception):
             await callback.message.delete()
-        except Exception:
-            pass
 
 
 @dp.message(F.text == "🔄 Перехват прав")
@@ -2729,11 +4047,8 @@ async def cmd_failover(message: Message) -> None:
     if not message.from_user or not db.is_any_admin(message.from_user.id):
         return
     new_active = db.failover_to_backup()
-    await message.answer(
-        f"🔄 Главные права переведены на резервного админа: <code>{new_active}</code>.",
-        parse_mode="HTML",
-        reply_markup=get_main_reply_keyboard(message.from_user.id),
-    )
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
+    await message.answer(f"🔄 Главные права переведены на резервного админа: <code>{new_active}</code>.", parse_mode="HTML", reply_markup=kb)
 
 
 @dp.message(F.text == "🔙 Вернуть права")
@@ -2742,11 +4057,8 @@ async def cmd_restore(message: Message) -> None:
     if not message.from_user or not db.is_any_admin(message.from_user.id):
         return
     restored = db.restore_primary_admin()
-    await message.answer(
-        f"🔙 Главные права возвращены основному админу: <code>{restored}</code>.",
-        parse_mode="HTML",
-        reply_markup=get_main_reply_keyboard(message.from_user.id),
-    )
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
+    await message.answer(f"🔙 Главные права возвращены основному админу: <code>{restored}</code>.", parse_mode="HTML", reply_markup=kb)
 
 
 # ======================== СПИСОК АНКЕТ И РАССЫЛКА ========================
@@ -2758,15 +4070,18 @@ async def _send_compact_profiles_page(target: Message | CallbackQuery, offset: i
         if isinstance(target, CallbackQuery):
             await safe_callback_answer(target, text, show_alert=True)
         elif target.from_user:
-            await target.answer(text, reply_markup=get_main_reply_keyboard(target.from_user.id))
+            kb = get_main_reply_keyboard(target.from_user.id) if target.chat.type == "private" else None
+            await target.answer(text, reply_markup=kb)
         return
 
     lines = [f"📑 <b>Список анкет ({offset + 1}–{min(offset + len(items), total)} из {total}):</b>\n"]
     action_rows: list[list[InlineKeyboardButton]] = []
 
     for p in items:
+        uid_tag = f" [ID: <code>{p['tg_user_id']}</code>]" if p.get("tg_user_id") else ""
+        blob_icon = "🖼" if p.get("has_photo_blob") else "⚠️"
         lines.append(
-            f"<b>#{p['id']}</b> — {p['name']} ({p['city']}) | <code>{p.get('tg_link') or '—'}</code> | просм: <b>{p['views_total']}</b>"
+            f"{blob_icon} <b>#{p['id']}</b> — {p['name']} ({p['city']}) | <code>{p.get('tg_link') or '—'}</code>{uid_tag} | просм: <b>{p['views_total']}</b>"
         )
         action_rows.append(
             [
@@ -2819,6 +4134,9 @@ async def btn_broadcast_start(message: Message, state: FSMContext) -> None:
 
 @dp.message(BroadcastFSM.audience, F.text.in_({"🟢 Только с доступом", "🌐 Всем пользователям"}))
 async def fsm_broadcast_audience(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
+        return
     only_access = message.text == "🟢 Только с доступом"
     await state.update_data(only_access=only_access)
     await state.set_state(BroadcastFSM.text)
@@ -2826,12 +4144,18 @@ async def fsm_broadcast_audience(message: Message, state: FSMContext) -> None:
 
 
 @dp.message(BroadcastFSM.audience)
-async def fsm_broadcast_audience_invalid(message: Message) -> None:
+async def fsm_broadcast_audience_invalid(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
+        return
     await message.answer("Выберите аудиторию кнопкой ниже или нажмите «❌ Отмена».", reply_markup=get_broadcast_audience_keyboard())
 
 
 @dp.message(BroadcastFSM.text)
 async def fsm_broadcast_preview(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
+        return
     text = (message.text or "").strip()
     if not text:
         await message.answer("Текст объявления не может быть пустым.")
@@ -2868,20 +4192,25 @@ async def fsm_broadcast_send(message: Message, state: FSMContext, bot: Bot) -> N
     sent_fail = 0
     for uid in recipients:
         try:
-            res = await send_single_system_message(
-                bot=bot,
-                user_id=uid,
-                text=f"📣 <b>Объявление:</b>\n\n{text}",
-                reply_markup=get_main_reply_keyboard(uid),
-                protect_content=True,
-            )
-            if res:
-                sent_ok += 1
-            else:
-                sent_fail += 1
+            while True:
+                try:
+                    has_access = await is_user_in_vip_channel(bot=bot, user_id=uid)
+                    target_kb = get_main_reply_keyboard(uid) if has_access else get_no_access_reply_keyboard()
+                    res = await send_single_system_message(
+                        bot=bot,
+                        user_id=uid,
+                        text=f"📣 <b>Объявление:</b>\n\n{text}",
+                        reply_markup=target_kb,
+                        protect_content=True,
+                    )
+                    if res:
+                        sent_ok += 1
+                    else:
+                        sent_fail += 1
+                    break
+                except TelegramRetryAfter as e:
+                    await asyncio.sleep(float(e.retry_after) + 0.5)
             await asyncio.sleep(0.05)
-        except TelegramRetryAfter as e:
-            await asyncio.sleep(float(e.retry_after) + 0.5)
         except Exception:
             sent_fail += 1
 
@@ -2894,6 +4223,8 @@ async def fsm_broadcast_send(message: Message, state: FSMContext, bot: Bot) -> N
 
 @dp.message(BroadcastFSM.confirm)
 async def fsm_broadcast_confirm_invalid(message: Message) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        return
     await message.answer("Нажмите «🚀 Отправить рассылку» или «❌ Отмена».", reply_markup=get_broadcast_confirm_keyboard())
 
 
@@ -2902,7 +4233,7 @@ async def fsm_broadcast_confirm_invalid(message: Message) -> None:
 async def _begin_add_profile(message: Message, state: FSMContext) -> None:
     await state.set_state(AddProfileFSM.number)
     await message.answer(
-        "Шаг 1/5. Введите <b>номер анкеты</b> (как в закрытом канале, например: <code>42</code>):",
+        "Шаг 1/5. Введите <b>номер анкеты</b> (например: <code>42</code>):",
         parse_mode="HTML",
         reply_markup=get_cancel_keyboard(),
     )
@@ -2929,6 +4260,9 @@ async def cb_add_more_profile(callback: CallbackQuery, state: FSMContext) -> Non
 
 @dp.message(AddProfileFSM.number)
 async def fsm_add_number(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
+        return
     raw = (message.text or "").strip().lstrip("#")
     if not raw.isdigit():
         await message.answer("Введите целый номер анкеты (например: <code>42</code>):", parse_mode="HTML")
@@ -2945,6 +4279,9 @@ async def fsm_add_number(message: Message, state: FSMContext) -> None:
 
 @dp.message(AddProfileFSM.photo, F.photo)
 async def fsm_add_photo(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
+        return
     file_id = message.photo[-1].file_id
     await state.update_data(photo_file_id=file_id)
     await state.set_state(AddProfileFSM.name)
@@ -2952,12 +4289,18 @@ async def fsm_add_photo(message: Message, state: FSMContext) -> None:
 
 
 @dp.message(AddProfileFSM.photo)
-async def fsm_add_photo_invalid(message: Message) -> None:
+async def fsm_add_photo_invalid(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
+        return
     await message.answer("Нужно отправить именно фото. Или нажмите «❌ Отмена».")
 
 
 @dp.message(AddProfileFSM.name)
 async def fsm_add_name(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
+        return
     text = (message.text or "").strip()
     if not text:
         await message.answer("Имя не может быть пустым.")
@@ -2969,6 +4312,9 @@ async def fsm_add_name(message: Message, state: FSMContext) -> None:
 
 @dp.message(AddProfileFSM.city)
 async def fsm_add_city(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
+        return
     city = (message.text or "").strip()
     if not city:
         await message.answer("Город не может быть пустым.")
@@ -2976,7 +4322,8 @@ async def fsm_add_city(message: Message, state: FSMContext) -> None:
     await state.update_data(city=city)
     await state.set_state(AddProfileFSM.tg_link)
     await message.answer(
-        "Шаг 5/5. Отправьте <b>Telegram девушки</b> (<code>@username</code> или ссылку <code>https://t.me/username</code>):",
+        "Шаг 5/5. Отправьте <b>Telegram ID девушки</b> (например: <code>123456789</code>), "
+        "<code>@username</code> или ссылку <code>https://t.me/username</code>:",
         parse_mode="HTML",
         reply_markup=get_cancel_keyboard(),
     )
@@ -2984,13 +4331,16 @@ async def fsm_add_city(message: Message, state: FSMContext) -> None:
 
 @dp.message(AddProfileFSM.tg_link)
 async def fsm_add_tg_link(message: Message, state: FSMContext, bot: Bot) -> None:
-    if not message.from_user:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
         return
     raw_link = (message.text or "").strip()
-    clean_link = normalize_tg_link(raw_link)
-    if not clean_link or len(clean_link) < 12:
-        await message.answer("Введите корректный @username или ссылку https://t.me/...")
+    if not _is_valid_profile_contact_input(raw_link):
+        await message.answer("Введите числовой Telegram ID, @username или ссылку https://t.me/...")
         return
+
+    clean_link = normalize_tg_link(raw_link)
+    tg_uid = extract_tg_user_id_from_link(raw_link)
 
     data = await state.get_data()
     await state.clear()
@@ -3000,20 +4350,26 @@ async def fsm_add_tg_link(message: Message, state: FSMContext, bot: Bot) -> None
     city = str(data["city"])
     photo_file_id = str(data["photo_file_id"])
 
+    compressed_photo = await download_and_compress_tg_photo(bot=bot, file_id=photo_file_id)
+
     db.add_profile(
         profile_id=profile_id,
         name=name,
         city=city,
         tg_link=clean_link,
         photo_file_id=photo_file_id,
+        tg_user_id=tg_uid,
+        photo_bytes=compressed_photo,
     )
     invalidate_profile_cache(profile_id)
 
     bot_username = (await bot.me()).username
+    uid_note = f"\n🆔 Telegram ID: <code>{tg_uid}</code>" if tg_uid else ""
+    photo_note = " (🖼 копия фото сохранена в БД)" if compressed_photo else ""
     await message.answer(
-        f"✅ Анкета <b>#{profile_id} — {name} ({city})</b> добавлена в каталог.\n"
-        f"🔗 ТГ: <code>{clean_link}</code>\n\n"
-        f"Ссылка для поста в закрытый канал:\n"
+        f"✅ Анкета <b>#{profile_id} — {name} ({city})</b> добавлена в каталог{photo_note}.\n"
+        f"🔗 ТГ: <code>{clean_link}</code>{uid_note}\n\n"
+        f"Ссылка для перехода к анкете:\n"
         f"<code>https://t.me/{bot_username}?start={profile_id}</code>",
         parse_mode="HTML",
         reply_markup=get_main_reply_keyboard(message.from_user.id),
@@ -3029,14 +4385,15 @@ async def _open_profile_editor(bot: Bot, chat_id: int, user_id: int, profile_id:
     profile = db.get_profile_by_id(profile_id)
     if not profile:
         return False
-    await bot.send_message(
-        chat_id=chat_id,
-        text="Карточка открыта для редактирования:",
-        reply_markup=get_main_reply_keyboard(user_id),
-    )
+    if chat_id == user_id:
+        await bot.send_message(
+            chat_id=chat_id,
+            text="Карточка открыта для редактирования:",
+            reply_markup=get_main_reply_keyboard(user_id),
+        )
     await bot.send_photo(
         chat_id=chat_id,
-        photo=profile["photo_file_id"],
+        photo=_build_photo_input_from_profile(profile),
         caption=format_profile_card_for_admin(profile),
         parse_mode="HTML",
         reply_markup=build_edit_fields_keyboard(profile_id),
@@ -3109,56 +4466,56 @@ async def cb_edit_field_start(callback: CallbackQuery, state: FSMContext) -> Non
     await safe_callback_answer(callback)
     await state.update_data(edit_profile_id=profile_id)
     if callback.message:
+        cancel_kb = get_cancel_keyboard() if callback.message.chat.type == "private" else None
         if field == "photo":
             await state.set_state(EditProfileFSM.photo)
             await callback.message.answer(
                 f"Отправьте новое фото для анкеты <b>#{profile_id}</b>:",
                 parse_mode="HTML",
-                reply_markup=get_cancel_keyboard(),
+                reply_markup=cancel_kb,
             )
         elif field == "name":
             await state.set_state(EditProfileFSM.name)
             await callback.message.answer(
                 f"Введите новое имя для анкеты <b>#{profile_id}</b>:",
                 parse_mode="HTML",
-                reply_markup=get_cancel_keyboard(),
+                reply_markup=cancel_kb,
             )
         elif field == "city":
             await state.set_state(EditProfileFSM.city)
             await callback.message.answer(
                 f"Введите новый город для анкеты <b>#{profile_id}</b>:",
                 parse_mode="HTML",
-                reply_markup=get_cancel_keyboard(),
+                reply_markup=cancel_kb,
             )
         elif field == "tg_link":
             await state.set_state(EditProfileFSM.tg_link)
             await callback.message.answer(
-                f"Введите новый Telegram девушки (<code>@username</code> или ссылку) для анкеты <b>#{profile_id}</b>:",
+                f"Введите новый Telegram ID (<code>123456789</code>), <code>@username</code> или ссылку для анкеты <b>#{profile_id}</b>:",
                 parse_mode="HTML",
-                reply_markup=get_cancel_keyboard(),
+                reply_markup=cancel_kb,
             )
 
 
 @dp.message(EditProfileFSM.photo, F.photo)
-async def fsm_edit_photo_save(message: Message, state: FSMContext) -> None:
-    if not message.from_user:
+async def fsm_edit_photo_save(message: Message, state: FSMContext, bot: Bot) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
         return
     data = await state.get_data()
     profile_id = int(data["edit_profile_id"])
     await state.clear()
 
     file_id = message.photo[-1].file_id
-    db.update_profile(profile_id, photo_file_id=file_id)
+    compressed_photo = await download_and_compress_tg_photo(bot=bot, file_id=file_id)
+    db.update_profile(profile_id, photo_file_id=file_id, photo_bytes=compressed_photo)
     invalidate_profile_cache(profile_id)
     profile = db.get_profile_by_id(profile_id)
-    await message.answer(
-        f"✅ Фото анкеты <b>#{profile_id}</b> обновлено.",
-        parse_mode="HTML",
-        reply_markup=get_main_reply_keyboard(message.from_user.id),
-    )
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
+    await message.answer(f"✅ Фото анкеты <b>#{profile_id}</b> обновлено и сохранено в БД.", parse_mode="HTML", reply_markup=kb)
     if profile:
         await message.answer_photo(
-            photo=profile["photo_file_id"],
+            photo=_build_photo_input_from_profile(profile),
             caption=format_profile_card_for_admin(profile),
             parse_mode="HTML",
             reply_markup=build_edit_fields_keyboard(profile_id),
@@ -3166,13 +4523,17 @@ async def fsm_edit_photo_save(message: Message, state: FSMContext) -> None:
 
 
 @dp.message(EditProfileFSM.photo)
-async def fsm_edit_photo_invalid(message: Message) -> None:
+async def fsm_edit_photo_invalid(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
+        return
     await message.answer("Нужно отправить именно фото. Или нажмите «❌ Отмена».")
 
 
 @dp.message(EditProfileFSM.name)
 async def fsm_edit_name_save(message: Message, state: FSMContext) -> None:
-    if not message.from_user:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
         return
     text = (message.text or "").strip()
     if not text:
@@ -3185,14 +4546,11 @@ async def fsm_edit_name_save(message: Message, state: FSMContext) -> None:
     db.update_profile(profile_id, name=text)
     invalidate_profile_cache(profile_id)
     profile = db.get_profile_by_id(profile_id)
-    await message.answer(
-        f"✅ Имя анкеты <b>#{profile_id}</b> обновлено.",
-        parse_mode="HTML",
-        reply_markup=get_main_reply_keyboard(message.from_user.id),
-    )
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
+    await message.answer(f"✅ Имя анкеты <b>#{profile_id}</b> обновлено.", parse_mode="HTML", reply_markup=kb)
     if profile:
         await message.answer_photo(
-            photo=profile["photo_file_id"],
+            photo=_build_photo_input_from_profile(profile),
             caption=format_profile_card_for_admin(profile),
             parse_mode="HTML",
             reply_markup=build_edit_fields_keyboard(profile_id),
@@ -3201,7 +4559,8 @@ async def fsm_edit_name_save(message: Message, state: FSMContext) -> None:
 
 @dp.message(EditProfileFSM.city)
 async def fsm_edit_city_save(message: Message, state: FSMContext) -> None:
-    if not message.from_user:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
         return
     text = (message.text or "").strip()
     if not text:
@@ -3214,14 +4573,11 @@ async def fsm_edit_city_save(message: Message, state: FSMContext) -> None:
     db.update_profile(profile_id, city=text)
     invalidate_profile_cache(profile_id)
     profile = db.get_profile_by_id(profile_id)
-    await message.answer(
-        f"✅ Город анкеты <b>#{profile_id}</b> обновлён.",
-        parse_mode="HTML",
-        reply_markup=get_main_reply_keyboard(message.from_user.id),
-    )
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
+    await message.answer(f"✅ Город анкеты <b>#{profile_id}</b> обновлён.", parse_mode="HTML", reply_markup=kb)
     if profile:
         await message.answer_photo(
-            photo=profile["photo_file_id"],
+            photo=_build_photo_input_from_profile(profile),
             caption=format_profile_card_for_admin(profile),
             parse_mode="HTML",
             reply_markup=build_edit_fields_keyboard(profile_id),
@@ -3230,27 +4586,32 @@ async def fsm_edit_city_save(message: Message, state: FSMContext) -> None:
 
 @dp.message(EditProfileFSM.tg_link)
 async def fsm_edit_tg_link_save(message: Message, state: FSMContext) -> None:
-    if not message.from_user:
+    if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
+        await state.clear()
         return
-    clean_link = normalize_tg_link(message.text or "")
-    if not clean_link or len(clean_link) < 12:
-        await message.answer("Введите корректный @username или ссылку https://t.me/...")
+    raw_link = (message.text or "").strip()
+    if not _is_valid_profile_contact_input(raw_link):
+        await message.answer("Введите числовой Telegram ID, @username или ссылку https://t.me/...")
         return
+    clean_link = normalize_tg_link(raw_link)
+    tg_uid = extract_tg_user_id_from_link(raw_link)
     data = await state.get_data()
     profile_id = int(data["edit_profile_id"])
     await state.clear()
 
-    db.update_profile(profile_id, tg_link=clean_link)
+    db.update_profile(profile_id, tg_link=clean_link, tg_user_id=tg_uid)
     invalidate_profile_cache(profile_id)
     profile = db.get_profile_by_id(profile_id)
+    uid_note = f" [ID: <code>{tg_uid}</code>]" if tg_uid else ""
+    kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
     await message.answer(
-        f"✅ ТГ ссылка анкеты <b>#{profile_id}</b> обновлена: <code>{clean_link}</code>",
+        f"✅ Контакт анкеты <b>#{profile_id}</b> обновлён: <code>{clean_link}</code>{uid_note}.",
         parse_mode="HTML",
-        reply_markup=get_main_reply_keyboard(message.from_user.id),
+        reply_markup=kb,
     )
     if profile:
         await message.answer_photo(
-            photo=profile["photo_file_id"],
+            photo=_build_photo_input_from_profile(profile),
             caption=format_profile_card_for_admin(profile),
             parse_mode="HTML",
             reply_markup=build_edit_fields_keyboard(profile_id),
@@ -3258,85 +4619,35 @@ async def fsm_edit_tg_link_save(message: Message, state: FSMContext) -> None:
 
 
 @dp.callback_query(F.data.startswith("edit_done:"))
-async def cb_edit_done(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.clear()
+async def cb_edit_done(callback: CallbackQuery) -> None:
+    if not callback.from_user or not db.is_any_admin(callback.from_user.id) or not callback.data:
+        await safe_callback_answer(callback, "Недостаточно прав", show_alert=True)
+        return
+    pid_str = callback.data.split(":", maxsplit=1)[1]
     await safe_callback_answer(callback, "Готово")
     if callback.message:
-        try:
-            await callback.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        if callback.from_user:
-            await callback.message.answer(
-                "Редактирование завершено.",
-                reply_markup=get_main_reply_keyboard(callback.from_user.id),
-            )
-
-
-@dp.callback_query(F.data.startswith("del_ask:"))
-async def cb_delete_ask(callback: CallbackQuery) -> None:
-    if not callback.from_user or not db.can_manage_catalog_and_access(callback.from_user.id) or not callback.data:
-        await safe_callback_answer(callback, "Недостаточно прав", show_alert=True)
-        return
-    await safe_callback_answer(callback)
-    pid_str = callback.data.split(":", maxsplit=1)[1]
-    if not pid_str.isdigit():
-        return
-    pid = int(pid_str)
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🗑 Да, удалить", callback_data=f"del_yes:{pid}"),
-                InlineKeyboardButton(text="Отмена", callback_data="del_no"),
-            ]
-        ]
-    )
-    if callback.message:
-        await callback.message.answer(f"Удалить анкету <b>#{pid}</b>?", parse_mode="HTML", reply_markup=kb)
-
-
-@dp.callback_query(F.data.startswith("del_yes:"))
-async def cb_delete_confirm(callback: CallbackQuery) -> None:
-    if not callback.from_user or not db.can_manage_catalog_and_access(callback.from_user.id) or not callback.data:
-        await safe_callback_answer(callback, "Недостаточно прав", show_alert=True)
-        return
-    await safe_callback_answer(callback)
-    pid_str = callback.data.split(":", maxsplit=1)[1]
-    if not pid_str.isdigit():
-        return
-    pid = int(pid_str)
-    deleted = db.delete_profile(pid)
-    if deleted:
-        invalidate_profile_cache(pid)
-    if callback.message:
+        with contextlib.suppress(Exception):
+            await callback.message.delete()
+        kb = get_main_reply_keyboard(callback.from_user.id) if callback.message.chat.type == "private" else None
         await callback.message.answer(
-            f"🗑 Анкета <b>#{pid}</b> удалена." if deleted else f"Анкета <b>#{pid}</b> не найдена.",
+            f"Редактирование анкеты <b>#{pid_str}</b> завершено.",
             parse_mode="HTML",
-            reply_markup=get_main_reply_keyboard(callback.from_user.id),
+            reply_markup=kb,
         )
 
 
-@dp.callback_query(F.data == "del_no")
-async def cb_delete_cancel(callback: CallbackQuery) -> None:
-    await safe_callback_answer(callback, "Отменено")
-    if callback.message:
-        try:
-            await callback.message.delete()
-        except Exception:
-            pass
-
-
 @dp.message(F.text == "🗑 Удалить анкету")
+@dp.message(Command("delete_profile"))
 async def btn_delete_profile_start(message: Message, state: FSMContext) -> None:
     if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
-        await message.answer("Нет прав на удаление анкет.")
+        await message.answer("Нет прав на удаление анкет. Сначала выполните «🔄 Перехват прав».")
         return
     await state.set_state(DeleteProfileFSM.profile_id)
     await message.answer("Введите номер анкеты для удаления:", reply_markup=get_cancel_keyboard())
 
 
 @dp.message(DeleteProfileFSM.profile_id)
-async def fsm_delete_profile_finish(message: Message, state: FSMContext) -> None:
+async def fsm_delete_profile_ask(message: Message, state: FSMContext) -> None:
     if not message.from_user or not db.can_manage_catalog_and_access(message.from_user.id):
         await state.clear()
         return
@@ -3344,123 +4655,192 @@ async def fsm_delete_profile_finish(message: Message, state: FSMContext) -> None
     if not raw.isdigit():
         await message.answer("Номер анкеты должен быть целым числом. Повторите ввод или нажмите «❌ Отмена».")
         return
+    pid = int(raw)
+    profile = db.get_profile_by_id(pid)
+    if not profile:
+        await message.answer(f"Анкета <b>#{pid}</b> не найдена. Введите другой номер или нажмите «❌ Отмена».", parse_mode="HTML")
+        return
+
     await state.clear()
-    profile_id = int(raw)
-    deleted = db.delete_profile(profile_id)
-    if deleted:
-        invalidate_profile_cache(profile_id)
-    msg = f"🗑 Анкета <b>#{profile_id}</b> удалена." if deleted else f"Анкета <b>#{profile_id}</b> не найдена."
-    await message.answer(msg, parse_mode="HTML", reply_markup=get_main_reply_keyboard(message.from_user.id))
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🗑 Да, удалить", callback_data=f"del_confirm:{pid}"),
+                InlineKeyboardButton(text="Отмена", callback_data="del_cancel"),
+            ]
+        ]
+    )
+    await message.answer(
+        f"Удалить анкету <b>#{pid} — {profile['name']} ({profile['city']})</b>?",
+        parse_mode="HTML",
+        reply_markup=kb,
+    )
 
 
-# ======================== АВТОПРИЁМ ЧЕКА БЕЗ НАЖАТИЯ КНОПКИ ========================
+@dp.callback_query(F.data.startswith("del_ask:"))
+async def cb_delete_ask(callback: CallbackQuery) -> None:
+    if not callback.from_user or not db.can_manage_catalog_and_access(callback.from_user.id) or not callback.data:
+        await safe_callback_answer(callback, "Недостаточно прав", show_alert=True)
+        return
+    pid_str = callback.data.split(":", maxsplit=1)[1]
+    if not pid_str.isdigit():
+        return
+    pid = int(pid_str)
+    profile = db.get_profile_by_id(pid)
+    if not profile:
+        await safe_callback_answer(callback, "Анкета уже удалена", show_alert=True)
+        return
 
-@dp.message(F.photo | F.document)
-async def handle_direct_receipt_upload(message: Message, bot: Bot) -> None:
+    await safe_callback_answer(callback)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🗑 Да, удалить", callback_data=f"del_confirm:{pid}"),
+                InlineKeyboardButton(text="Отмена", callback_data="del_cancel"),
+            ]
+        ]
+    )
+    if callback.message:
+        await callback.message.answer(
+            f"Удалить анкету <b>#{pid} — {profile['name']} ({profile['city']})</b>?",
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+
+
+@dp.callback_query(F.data.startswith("del_confirm:"))
+async def cb_delete_confirm(callback: CallbackQuery) -> None:
+    if not callback.from_user or not db.can_manage_catalog_and_access(callback.from_user.id) or not callback.data:
+        await safe_callback_answer(callback, "Недостаточно прав", show_alert=True)
+        return
+    pid_str = callback.data.split(":", maxsplit=1)[1]
+    if not pid_str.isdigit():
+        return
+    pid = int(pid_str)
+    deleted = db.delete_profile(pid)
+    invalidate_profile_cache(pid)
+    await safe_callback_answer(callback, "Удалено" if deleted else "Не найдено", show_alert=False)
+
+    if callback.message:
+        with contextlib.suppress(Exception):
+            await callback.message.delete()
+        text = f"🗑 Анкета <b>#{pid}</b> удалена." if deleted else f"Анкета <b>#{pid}</b> не найдена."
+        await callback.message.answer(text, parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "del_cancel")
+async def cb_delete_cancel(callback: CallbackQuery) -> None:
+    if not callback.from_user or not db.is_any_admin(callback.from_user.id):
+        await safe_callback_answer(callback, "Недостаточно прав", show_alert=True)
+        return
+    await safe_callback_answer(callback, "Отменено")
+    if callback.message:
+        with contextlib.suppress(Exception):
+            await callback.message.delete()
+
+
+# ======================== ПРИЁМ ЧЕКОВ В ЛС БЕЗ СОСТОЯНИЯ ========================
+
+@dp.message(F.chat.type == "private", F.photo | F.document)
+async def handle_direct_receipt_or_file(message: Message, state: FSMContext, bot: Bot) -> None:
     user = message.from_user
-    if not user or db.is_any_admin(user.id):
+    if not user:
+        return
+
+    cur_state = await state.get_state()
+    if cur_state in {AddProfileFSM.photo.state, EditProfileFSM.photo.state}:
+        return
+
+    if db.is_any_admin(user.id):
+        return
+
+    await delete_user_message_silently(message)
+
+    forwarded = await _forward_receipt_to_admins(message=message, bot=bot)
+    if forwarded:
+        await delete_payment_message_for_user(bot=bot, user_id=user.id)
+        has_access = await is_user_in_vip_channel(bot=bot, user_id=user.id)
+        user_kb = get_main_reply_keyboard(user.id) if has_access else get_no_access_reply_keyboard()
+        await send_single_system_message(
+            bot=bot,
+            user_id=user.id,
+            text="✅ <b>Чек / файл отправлен администратору на проверку!</b>\nКак только оплата подтвердится, доступ откроется автоматически.",
+            reply_markup=user_kb,
+            protect_content=True,
+        )
+
+
+@dp.message(F.chat.type == "private")
+async def handle_private_fallback(message: Message, state: FSMContext, bot: Bot) -> None:
+    user = message.from_user
+    if not user:
+        return
+    if db.is_any_admin(user.id):
         return
 
     await delete_user_message_silently(message)
     if not await ensure_vip_access_or_deny(message, bot=bot):
         return
 
-    await _forward_receipt_to_admins(message=message, bot=bot)
-    await delete_payment_message_for_user(bot=bot, user_id=user.id)
-    await send_single_system_message(
-        bot=bot,
-        user_id=user.id,
-        text="✅ <b>Чек отправлен администратору на проверку!</b>\nКак только оплата подтвердится, контакты откроются автоматически.",
-        reply_markup=get_main_reply_keyboard(user.id),
-        protect_content=True,
-    )
-
-
-# ======================== ПОИСК ПО НОМЕРУ БЕЗ НАЖАТИЯ КНОПКИ ========================
-
-@dp.message(F.text)
-async def handle_direct_number_input(message: Message, bot: Bot) -> None:
-    if not message.from_user or not message.text:
+    raw = (message.text or "").strip().lstrip("#")
+    if raw.isdigit():
+        num = int(raw)
+        await log_client_activity(
+            bot=bot,
+            user_id=user.id,
+            action_text=f"🔎 Номер <b>#{num}</b>",
+            username=user.username,
+            first_name=user.first_name,
+        )
+        profile = db.get_profile_by_id(num)
+        await send_or_edit_profile(
+            message,
+            bot=bot,
+            user_id=user.id,
+            profile=profile,
+            edit_existing=False,
+            replace_previous=True,
+        )
         return
 
-    if not db.is_any_admin(message.from_user.id):
-        await delete_user_message_silently(message)
-
-    db.upsert_user(message.from_user.id, message.from_user.username, message.from_user.first_name)
-
-    if not await ensure_vip_access_or_deny(message, bot=bot):
-        return
-
-    cleaned = message.text.strip()
-    match = re.fullmatch(r"#?(\d{1,6})", cleaned)
-    if not match:
-        if db.is_any_admin(message.from_user.id):
-            await message.answer(
-                "Отправьте <b>номер анкеты</b> (например: <code>42</code>) или выберите действие на клавиатуре.",
-                parse_mode="HTML",
-                reply_markup=get_main_reply_keyboard(message.from_user.id),
-            )
-        else:
-            await send_single_system_message(
+    cur_state = await state.get_state()
+    if cur_state is None:
+        if raw:
+            await log_client_activity(
                 bot=bot,
-                user_id=message.from_user.id,
-                text="Отправьте <b>номер анкеты</b> из канала (например: <code>42</code>) или воспользуйтесь кнопками меню.",
-                reply_markup=get_main_reply_keyboard(message.from_user.id),
-                protect_content=True,
+                user_id=user.id,
+                action_text=f"💬 Сообщение: <code>{html.escape(raw[:120])}</code>",
+                username=user.username,
+                first_name=user.first_name,
             )
-        return
-
-    num = int(match.group(1))
-    profile = db.get_profile_by_id(num)
-    await send_or_edit_profile(
-        message,
-        bot=bot,
-        user_id=message.from_user.id,
-        profile=profile,
-        edit_existing=False,
-        replace_previous=True,
-    )
-
-
-# ======================== ГЛОБАЛЬНЫЙ ПЕРЕХВАТ ОШИБОК ========================
-
-@dp.errors()
-async def global_error_handler(event: ErrorEvent) -> bool:
-    exc = event.exception
-    if isinstance(exc, TelegramBadRequest):
-        msg = str(exc)
-        if "query is too old" in msg or "message is not modified" in msg or "message to delete not found" in msg:
-            return True
-    if isinstance(exc, TelegramForbiddenError):
-        return True
-    logger.exception("Необработанная ошибка в апдейте: %s", exc)
-    return True
+        filter_city = db.get_user_filter_city(user.id)
+        last_pid = db.get_last_viewed_profile_id(user.id)
+        profile = db.get_profile_by_id(last_pid) if last_pid else db.get_adjacent_profile(None, "next", city=filter_city)
+        await send_or_edit_profile(
+            message,
+            bot=bot,
+            user_id=user.id,
+            profile=profile,
+            edit_existing=False,
+            replace_previous=True,
+        )
 
 
-# ======================== ТОЧКА ВХОДА ========================
+@dp.error()
+async def on_error(event: ErrorEvent) -> None:
+    logger.exception("Необработанное исключение в диспетчере: %s", event.exception)
+
 
 async def main() -> None:
     bot = Bot(token=BOT_TOKEN)
     backup_task = asyncio.create_task(background_backup_loop(bot))
-    worker_task = asyncio.create_task(background_username_worker_loop(bot))
     try:
-        while True:
-            try:
-                await dp.start_polling(
-                    bot,
-                    drop_pending_updates=True,
-                    allowed_updates=dp.resolve_used_update_types(),
-                )
-                break
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.error("Сбой поллинга (%s), перезапуск через 3 секунды...", exc)
-                await asyncio.sleep(3)
+        logger.info("Бот запущен...")
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         backup_task.cancel()
-        worker_task.cancel()
-        await asyncio.gather(backup_task, worker_task, return_exceptions=True)
+        with contextlib.suppress(asyncio.CancelledError):
+            await backup_task
         await bot.session.close()
 
 
