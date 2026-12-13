@@ -63,9 +63,18 @@ db = Database(
     backup_admin_id=BACKUP_ADMIN_ID,
 )
 
-# Ключ кэша: (profile_id, user_id, can_view, views_count, pos_line, is_fav)
-_WATERMARK_CACHE: dict[tuple[int, int, bool, int, str, bool], bytes] = {}
-_WATERMARK_SEMAPHORE = asyncio.Semaphore(3)
+# Кэш исходных фото по profile_id, чтобы не качать их повторно из Telegram/БД
+_SOURCE_PHOTO_CACHE: dict[int, bytes] = {}
+# Ключ кэша рендера БЕЗ views_count: (profile_id, user_id, can_view, is_fav)
+_WATERMARK_CACHE: dict[tuple[int, int, bool, bool], bytes] = {}
+_WATERMARK_SEMAPHORE = asyncio.Semaphore(4)
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _spawn_background(coro: Awaitable[Any]) -> None:
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
 
 
 # ======================== АНТИФЛУД / ЗАЩИТА ОТ ПЕРЕГРУЗКИ ========================
@@ -430,6 +439,39 @@ async def send_to_user_topic(
     return False
 
 
+async def _log_client_activity_worker(
+    bot: Bot,
+    user_id: int,
+    action_text: str,
+    username: Optional[str] = None,
+    first_name: Optional[str] = None,
+) -> None:
+    try:
+        plain_action = re.sub(r"<[^>]+>", "", action_text or "").strip()
+        db.log_activity(user_id=user_id, action=plain_action)
+
+        line = f"🧭 {action_text}"
+        sent_to_topic = await send_to_user_topic(
+            bot=bot,
+            user_id=user_id,
+            text=line,
+            username=username,
+            first_name=first_name,
+        )
+        if not sent_to_topic and not get_admin_forum_id():
+            for admin_id in get_notified_admin_ids():
+                if admin_id == user_id:
+                    continue
+                with contextlib.suppress(Exception):
+                    await bot.send_message(
+                        chat_id=admin_id,
+                        text=f"{line} (<code>{user_id}</code>)",
+                        parse_mode="HTML",
+                    )
+    except Exception as exc:
+        logger.debug("Ошибка фонового логирования активности для %s: %s", user_id, exc)
+
+
 async def log_client_activity(
     bot: Bot,
     user_id: int,
@@ -439,27 +481,15 @@ async def log_client_activity(
 ) -> None:
     if db.is_any_admin(user_id):
         return
-    plain_action = re.sub(r"<[^>]+>", "", action_text or "").strip()
-    db.log_activity(user_id=user_id, action=plain_action)
-
-    line = f"🧭 {action_text}"
-    sent_to_topic = await send_to_user_topic(
-        bot=bot,
-        user_id=user_id,
-        text=line,
-        username=username,
-        first_name=first_name,
+    _spawn_background(
+        _log_client_activity_worker(
+            bot=bot,
+            user_id=user_id,
+            action_text=action_text,
+            username=username,
+            first_name=first_name,
+        )
     )
-    if not sent_to_topic and not get_admin_forum_id():
-        for admin_id in get_notified_admin_ids():
-            if admin_id == user_id:
-                continue
-            with contextlib.suppress(Exception):
-                await bot.send_message(
-                    chat_id=admin_id,
-                    text=f"{line} (<code>{user_id}</code>)",
-                    parse_mode="HTML",
-                )
 
 
 # ======================== СЖАТИЕ И СОХРАНЕНИЕ ФОТО В БД ========================
@@ -471,7 +501,7 @@ def _compress_source_photo_sync(raw_bytes: bytes) -> bytes:
             ratio = 1080.0 / float(rgb.width)
             rgb = rgb.resize((1080, max(1, int(rgb.height * ratio))), Image.Resampling.LANCZOS)
         out = io.BytesIO()
-        rgb.save(out, format="JPEG", quality=88, optimize=True)
+        rgb.save(out, format="JPEG", quality=85)
         return out.getvalue()
 
 
@@ -581,7 +611,6 @@ def _is_payment_card_message(text: str) -> bool:
     raw = (text or "").strip()
     if not raw:
         return False
-    # 13-19 цифр подряд или сгруппированных по 4 цифры
     digits_only = re.sub(r"[\s\-]+", "", raw)
     if re.search(r"\d{13,19}", digits_only):
         return True
@@ -751,7 +780,6 @@ def render_protected_profile_card(
     title_line: str,
     city_line: str,
     status_line: str,
-    views_line: str,
     is_unlocked: bool,
 ) -> bytes:
     with Image.open(io.BytesIO(image_bytes)) as raw_img:
@@ -763,7 +791,7 @@ def render_protected_profile_card(
         photo = photo.resize((target_w, max(1, int(photo.height * ratio))), Image.Resampling.LANCZOS)
 
     w, photo_h = photo.size
-    footer_h = max(205, int(w * 0.27))
+    footer_h = max(170, int(w * 0.22))
     total_h = photo_h + footer_h
 
     canvas = Image.new("RGBA", (w, total_h), (18, 20, 26, 255))
@@ -778,25 +806,20 @@ def render_protected_profile_card(
     font_title = _load_font(max(28, w // 22))
     font_city = _load_font(max(22, w // 28))
     font_status = _load_font(max(20, w // 31))
-    font_views = _load_font(max(17, w // 37))
 
     title_fit = _truncate_text_to_width(draw, title_line, font_title, max_text_w)
     city_fit = _truncate_text_to_width(draw, city_line, font_city, max_text_w)
     status_fit = _truncate_text_to_width(draw, status_line, font_status, max_text_w)
-    views_fit = _truncate_text_to_width(draw, views_line, font_views, max_text_w)
 
-    y_cursor = photo_h + max(18, int(footer_h * 0.10))
+    y_cursor = photo_h + max(20, int(footer_h * 0.13))
     draw.text((pad_x, y_cursor), title_fit, font=font_title, fill=(255, 255, 255, 255))
 
-    y_cursor += max(38, int(footer_h * 0.23))
+    y_cursor += max(40, int(footer_h * 0.28))
     draw.text((pad_x, y_cursor), city_fit, font=font_city, fill=(205, 212, 224, 255))
 
-    y_cursor += max(36, int(footer_h * 0.22))
+    y_cursor += max(38, int(footer_h * 0.27))
     status_color = (88, 224, 138, 255) if is_unlocked else (245, 185, 85, 255)
     draw.text((pad_x, y_cursor), status_fit, font=font_status, fill=status_color)
-
-    y_cursor += max(34, int(footer_h * 0.21))
-    draw.text((pad_x, y_cursor), views_fit, font=font_views, fill=(140, 149, 166, 255))
 
     overlay = Image.new("RGBA", (w, total_h), (0, 0, 0, 0))
     w_draw = ImageDraw.Draw(overlay)
@@ -828,8 +851,41 @@ def render_protected_profile_card(
 
     combined = Image.alpha_composite(canvas, overlay).convert("RGB")
     out = io.BytesIO()
-    combined.save(out, format="JPEG", quality=90, optimize=True)
+    combined.save(out, format="JPEG", quality=85)
     return out.getvalue()
+
+
+async def _get_profile_raw_source(bot: Bot, file_id: str, profile: dict) -> bytes:
+    profile_id = int(profile["id"])
+    cached_src = _SOURCE_PHOTO_CACHE.get(profile_id)
+    if cached_src:
+        return cached_src
+
+    raw_source: Optional[bytes] = None
+    if profile.get("has_photo_blob"):
+        raw_source = db.get_profile_photo_bytes(profile_id)
+
+    if not raw_source and file_id:
+        try:
+            tg_file = await bot.get_file(file_id)
+            buf = io.BytesIO()
+            await bot.download_file(tg_file.file_path, destination=buf)
+            raw_source = buf.getvalue()
+            if raw_source and not profile.get("has_photo_blob"):
+                compressed = await asyncio.to_thread(_compress_source_photo_sync, raw_source)
+                db.update_profile(profile_id, photo_bytes=compressed)
+                raw_source = compressed
+        except Exception as exc:
+            logger.info("file_id для анкеты #%s недоступен (%s), читаем фото из БД...", profile_id, exc)
+            raw_source = db.get_profile_photo_bytes(profile_id)
+
+    if not raw_source:
+        raise RuntimeError(f"Фото для анкеты #{profile_id} не найдено ни в Telegram, ни в БД")
+
+    _SOURCE_PHOTO_CACHE[profile_id] = raw_source
+    if len(_SOURCE_PHOTO_CACHE) > 250:
+        _SOURCE_PHOTO_CACHE.pop(next(iter(_SOURCE_PHOTO_CACHE)))
+    return raw_source
 
 
 async def build_watermarked_input_file(
@@ -838,29 +894,17 @@ async def build_watermarked_input_file(
     profile: dict,
     user_id: int,
     can_view: bool,
-    views_count: int,
+    views_count: int = 0,
     pos_line: str = "",
     is_fav: bool = False,
 ) -> BufferedInputFile:
     profile_id = int(profile["id"])
-    cache_key = (profile_id, user_id, can_view, views_count, pos_line, is_fav)
+    # views_count и pos_line вынесены в caption, чтобы не сбрасывать кэш картинки при каждом просмотре
+    cache_key = (profile_id, user_id, can_view, bool(is_fav))
     if cache_key not in _WATERMARK_CACHE:
         async with _WATERMARK_SEMAPHORE:
             if cache_key not in _WATERMARK_CACHE:
-                raw_source: Optional[bytes] = None
-                try:
-                    tg_file = await bot.get_file(file_id)
-                    buf = io.BytesIO()
-                    await bot.download_file(tg_file.file_path, destination=buf)
-                    raw_source = buf.getvalue()
-                    if not profile.get("has_photo_blob"):
-                        compressed = await asyncio.to_thread(_compress_source_photo_sync, raw_source)
-                        db.update_profile(profile_id, photo_bytes=compressed)
-                except Exception as exc:
-                    logger.info("file_id для анкеты #%s недоступен (%s), читаем фото из БД...", profile_id, exc)
-                    raw_source = db.get_profile_photo_bytes(profile_id)
-                    if not raw_source:
-                        raise
+                raw_source = await _get_profile_raw_source(bot=bot, file_id=file_id, profile=profile)
 
                 name = str(profile.get("name") or "—")
                 city = str(profile.get("city") or "—")
@@ -872,7 +916,6 @@ async def build_watermarked_input_file(
                     if can_view
                     else "Контакт закрыт — купите контакт или полный доступ"
                 )
-                views_line = f"Просмотров: {views_count}" + (f"  |  {pos_line}" if pos_line else "")
 
                 rendered = await asyncio.to_thread(
                     render_protected_profile_card,
@@ -881,17 +924,24 @@ async def build_watermarked_input_file(
                     title_line,
                     city_line,
                     status_line,
-                    views_line,
                     can_view,
                 )
                 _WATERMARK_CACHE[cache_key] = rendered
-                if len(_WATERMARK_CACHE) > 800:
+                if len(_WATERMARK_CACHE) > 1200:
                     _WATERMARK_CACHE.pop(next(iter(_WATERMARK_CACHE)))
 
     return BufferedInputFile(_WATERMARK_CACHE[cache_key], filename=f"p{profile_id}_u{user_id}.jpg")
 
 
+def _build_profile_caption(views_count: int, pos_line: str) -> str:
+    parts = [f"👁 Просмотров: <b>{views_count}</b>"]
+    if pos_line:
+        parts.append(f"📋 <b>{html.escape(pos_line)}</b>")
+    return "  |  ".join(parts)
+
+
 def invalidate_profile_cache(profile_id: int) -> None:
+    _SOURCE_PHOTO_CACHE.pop(profile_id, None)
     keys_to_drop = [k for k in _WATERMARK_CACHE if k[0] == profile_id]
     for k in keys_to_drop:
         _WATERMARK_CACHE.pop(k, None)
@@ -1329,10 +1379,12 @@ async def send_or_edit_profile(
             await send_single_system_message(bot, user_id, err_txt, reply_markup=get_main_reply_keyboard(user_id))
         return
 
+    caption_text = _build_profile_caption(views_count=views_count, pos_line=pos_line)
+
     if isinstance(target, CallbackQuery) and edit_existing and target.message and target.message.photo:
         with contextlib.suppress(Exception):
             await target.message.edit_media(
-                media=InputMediaPhoto(media=photo_file, caption=None),
+                media=InputMediaPhoto(media=photo_file, caption=caption_text, parse_mode="HTML"),
                 reply_markup=kb,
             )
             db.set_last_catalog_msg_id(user_id, target.message.message_id)
@@ -1345,7 +1397,8 @@ async def send_or_edit_profile(
         sent = await bot.send_photo(
             chat_id=chat_id,
             photo=photo_file,
-            caption=None,
+            caption=caption_text,
+            parse_mode="HTML",
             reply_markup=kb,
             protect_content=True,
         )
@@ -1394,12 +1447,14 @@ async def refresh_user_active_profile_window(
     except Exception:
         return False
 
+    caption_text = _build_profile_caption(views_count=views_count, pos_line=pos_line)
+
     if cat_msg_id:
         try:
             await bot.edit_message_media(
                 chat_id=user_id,
                 message_id=int(cat_msg_id),
-                media=InputMediaPhoto(media=photo_file, caption=None),
+                media=InputMediaPhoto(media=photo_file, caption=caption_text, parse_mode="HTML"),
                 reply_markup=kb,
             )
             return True
@@ -1410,7 +1465,8 @@ async def refresh_user_active_profile_window(
         sent = await bot.send_photo(
             chat_id=user_id,
             photo=photo_file,
-            caption=None,
+            caption=caption_text,
+            parse_mode="HTML",
             reply_markup=kb,
             protect_content=True,
         )
@@ -1514,7 +1570,6 @@ async def notify_admins(
             first_name=topic_first_name,
         )
 
-    # Когда информация отправлена в топик клиента, не дублируем её в личку админу
     if sent_to_topic:
         return
     if topic_user_id and get_admin_forum_id() and not force_dm_if_no_topic:
@@ -3822,6 +3877,7 @@ async def cmd_sync_photos_to_db(message: Message, bot: Bot) -> None:
         compressed = await download_and_compress_tg_photo(bot=bot, file_id=full_prof["photo_file_id"])
         if compressed:
             db.update_profile(pid, photo_bytes=compressed)
+            invalidate_profile_cache(pid)
             saved_ok += 1
         else:
             failed_ids.append(pid)
@@ -4023,6 +4079,7 @@ async def cb_reset_db_confirm(callback: CallbackQuery) -> None:
         await safe_callback_answer(callback, "Доступно только главному админу", show_alert=True)
         return
 
+    _SOURCE_PHOTO_CACHE.clear()
     _WATERMARK_CACHE.clear()
     db.reset_all_data()
     await safe_callback_answer(callback, "База очищена", show_alert=True)
@@ -4841,6 +4898,9 @@ async def main() -> None:
         backup_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await backup_task
+        if _BACKGROUND_TASKS:
+            for t in list(_BACKGROUND_TASKS):
+                t.cancel()
         await bot.session.close()
 
 
