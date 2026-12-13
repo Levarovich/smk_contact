@@ -67,6 +67,13 @@ db = Database(
 _SOURCE_PHOTO_CACHE: dict[int, bytes] = {}
 # Ключ кэша рендера БЕЗ views_count: (profile_id, user_id, can_view, is_fav)
 _WATERMARK_CACHE: dict[tuple[int, int, bool, bool], bytes] = {}
+# Кэш Telegram file_id для готовых рендеров: (profile_id, user_id, can_view, is_fav) -> (file_id, expires_at)
+_RENDERED_FILE_ID_CACHE: dict[tuple[int, int, bool, bool], tuple[str, float]] = {}
+# Короткий TTL-кэш списков ID каталога по городу: city_key -> (ids, expires_at)
+_CATALOG_IDS_CACHE: dict[str, tuple[list[int], float]] = {}
+# Короткий TTL-кэш данных пользователя/прав: (user_id, profile_id) -> (payload, expires_at)
+_USER_FAST_CACHE: dict[int, tuple[dict[str, Any], float]] = {}
+
 _WATERMARK_SEMAPHORE = asyncio.Semaphore(4)
 _BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
 
@@ -77,10 +84,55 @@ def _spawn_background(coro: Awaitable[Any]) -> None:
     task.add_done_callback(_BACKGROUND_TASKS.discard)
 
 
+def _invalidate_user_fast_cache(user_id: int) -> None:
+    _USER_FAST_CACHE.pop(user_id, None)
+
+
+def _invalidate_catalog_cache() -> None:
+    _CATALOG_IDS_CACHE.clear()
+
+
+def _get_cached_catalog_ids(city: Optional[str]) -> list[int]:
+    key = (city or "").strip().lower()
+    now = time.monotonic()
+    entry = _CATALOG_IDS_CACHE.get(key)
+    if entry and entry[1] > now:
+        return entry[0]
+    ids = db.get_catalog_ids(city=city)
+    _CATALOG_IDS_CACHE[key] = (ids, now + 5.0)
+    return ids
+
+
+def _get_user_fast_state(user_id: int) -> dict[str, Any]:
+    now = time.monotonic()
+    entry = _USER_FAST_CACHE.get(user_id)
+    if entry and entry[1] > now:
+        return dict(entry[0])
+    win = db.get_user_window_state(user_id)
+    uinfo = db.get_user_info(user_id) or {}
+    has_full = db.has_full_access(user_id)
+    payload = {
+        "filter_city": win.get("filter_city") or uinfo.get("filter_city"),
+        "last_viewed_profile_id": win.get("last_viewed_profile_id"),
+        "has_full": has_full,
+        "username": uinfo.get("username"),
+        "first_name": uinfo.get("first_name"),
+    }
+    _USER_FAST_CACHE[user_id] = (payload, now + 3.0)
+    return dict(payload)
+
+
+def _can_view_contact_fast(user_id: int, profile_id: int, fast_state: Optional[dict[str, Any]] = None) -> bool:
+    st = fast_state or _get_user_fast_state(user_id)
+    if st.get("has_full"):
+        return True
+    return db.can_view_contact(user_id=user_id, profile_id=profile_id)
+
+
 # ======================== АНТИФЛУД / ЗАЩИТА ОТ ПЕРЕГРУЗКИ ========================
 
 class AntiFloodMiddleware(BaseMiddleware):
-    def __init__(self, rate_limit: float = 0.65, burst_limit: int = 8, ban_seconds: float = 15.0) -> None:
+    def __init__(self, rate_limit: float = 0.55, burst_limit: int = 8, ban_seconds: float = 15.0) -> None:
         self.rate_limit = rate_limit
         self.burst_limit = burst_limit
         self.ban_seconds = ban_seconds
@@ -448,7 +500,7 @@ async def _log_client_activity_worker(
 ) -> None:
     try:
         plain_action = re.sub(r"<[^>]+>", "", action_text or "").strip()
-        db.log_activity(user_id=user_id, action=plain_action)
+        await asyncio.to_thread(db.log_activity, user_id=user_id, action=plain_action)
 
         line = f"🧭 {action_text}"
         sent_to_topic = await send_to_user_topic(
@@ -499,9 +551,9 @@ def _compress_source_photo_sync(raw_bytes: bytes) -> bytes:
         rgb = img.convert("RGB")
         if rgb.width > 1080:
             ratio = 1080.0 / float(rgb.width)
-            rgb = rgb.resize((1080, max(1, int(rgb.height * ratio))), Image.Resampling.LANCZOS)
+            rgb = rgb.resize((1080, max(1, int(rgb.height * ratio))), Image.Resampling.BILINEAR)
         out = io.BytesIO()
-        rgb.save(out, format="JPEG", quality=85)
+        rgb.save(out, format="JPEG", quality=82)
         return out.getvalue()
 
 
@@ -518,7 +570,7 @@ async def download_and_compress_tg_photo(bot: Bot, file_id: str) -> Optional[byt
 
 def _build_photo_input_from_profile(profile: dict) -> str | BufferedInputFile:
     pid = int(profile["id"])
-    raw_bytes = db.get_profile_photo_bytes(pid)
+    raw_bytes = _SOURCE_PHOTO_CACHE.get(pid) or db.get_profile_photo_bytes(pid)
     if raw_bytes:
         return BufferedInputFile(raw_bytes, filename=f"profile_{pid}.jpg")
     return profile["photo_file_id"]
@@ -585,24 +637,18 @@ async def resolve_user_identifier(
     return None, uname, None
 
 
-async def resolve_profile_contact_url(bot: Bot, profile: dict) -> str:
-    pid = int(profile["id"])
+def get_profile_contact_url_fast(profile: dict) -> str:
     raw_link = (profile.get("tg_link") or "").strip()
     tg_uid = profile.get("tg_user_id") or extract_tg_user_id_from_link(raw_link)
-
+    if raw_link.startswith(("https://t.me/", "http://t.me/", "tg://")):
+        return raw_link
     if tg_uid:
-        uid_int = int(tg_uid)
-        with contextlib.suppress(Exception):
-            chat = await bot.get_chat(uid_int)
-            fresh_username = (getattr(chat, "username", None) or "").strip()
-            if fresh_username:
-                fresh_url = f"https://t.me/{fresh_username}"
-                if fresh_url != raw_link:
-                    db.update_profile(pid, tg_link=fresh_url, tg_user_id=uid_int)
-                return fresh_url
-        return f"tg://user?id={uid_int}"
-
+        return f"tg://user?id={int(tg_uid)}"
     return normalize_tg_link(raw_link)
+
+
+async def resolve_profile_contact_url(bot: Bot, profile: dict) -> str:
+    return get_profile_contact_url_fast(profile)
 
 
 # ======================== ФОРМАТИРОВАНИЕ РЕКВИЗИТОВ ДЛЯ КОПИРОВАНИЯ ========================
@@ -785,13 +831,13 @@ def render_protected_profile_card(
     with Image.open(io.BytesIO(image_bytes)) as raw_img:
         photo = raw_img.convert("RGBA")
 
-    target_w = max(720, min(1080, photo.width))
+    target_w = max(720, min(960, photo.width))
     if photo.width != target_w:
         ratio = target_w / float(photo.width)
-        photo = photo.resize((target_w, max(1, int(photo.height * ratio))), Image.Resampling.LANCZOS)
+        photo = photo.resize((target_w, max(1, int(photo.height * ratio))), Image.Resampling.BILINEAR)
 
     w, photo_h = photo.size
-    footer_h = max(170, int(w * 0.22))
+    footer_h = max(160, int(w * 0.21))
     total_h = photo_h + footer_h
 
     canvas = Image.new("RGBA", (w, total_h), (18, 20, 26, 255))
@@ -800,24 +846,24 @@ def render_protected_profile_card(
     draw = ImageDraw.Draw(canvas)
     draw.line([(0, photo_h), (w, photo_h)], fill=(52, 58, 72, 255), width=2)
 
-    pad_x = max(26, w // 25)
+    pad_x = max(24, w // 25)
     max_text_w = w - pad_x * 2
 
-    font_title = _load_font(max(28, w // 22))
-    font_city = _load_font(max(22, w // 28))
-    font_status = _load_font(max(20, w // 31))
+    font_title = _load_font(max(26, w // 23))
+    font_city = _load_font(max(21, w // 29))
+    font_status = _load_font(max(19, w // 32))
 
     title_fit = _truncate_text_to_width(draw, title_line, font_title, max_text_w)
     city_fit = _truncate_text_to_width(draw, city_line, font_city, max_text_w)
     status_fit = _truncate_text_to_width(draw, status_line, font_status, max_text_w)
 
-    y_cursor = photo_h + max(20, int(footer_h * 0.13))
+    y_cursor = photo_h + max(18, int(footer_h * 0.13))
     draw.text((pad_x, y_cursor), title_fit, font=font_title, fill=(255, 255, 255, 255))
 
-    y_cursor += max(40, int(footer_h * 0.28))
+    y_cursor += max(38, int(footer_h * 0.28))
     draw.text((pad_x, y_cursor), city_fit, font=font_city, fill=(205, 212, 224, 255))
 
-    y_cursor += max(38, int(footer_h * 0.27))
+    y_cursor += max(36, int(footer_h * 0.27))
     status_color = (88, 224, 138, 255) if is_unlocked else (245, 185, 85, 255)
     draw.text((pad_x, y_cursor), status_fit, font=font_status, fill=status_color)
 
@@ -851,7 +897,7 @@ def render_protected_profile_card(
 
     combined = Image.alpha_composite(canvas, overlay).convert("RGB")
     out = io.BytesIO()
-    combined.save(out, format="JPEG", quality=85)
+    combined.save(out, format="JPEG", quality=80)
     return out.getvalue()
 
 
@@ -863,7 +909,7 @@ async def _get_profile_raw_source(bot: Bot, file_id: str, profile: dict) -> byte
 
     raw_source: Optional[bytes] = None
     if profile.get("has_photo_blob"):
-        raw_source = db.get_profile_photo_bytes(profile_id)
+        raw_source = await asyncio.to_thread(db.get_profile_photo_bytes, profile_id)
 
     if not raw_source and file_id:
         try:
@@ -873,11 +919,11 @@ async def _get_profile_raw_source(bot: Bot, file_id: str, profile: dict) -> byte
             raw_source = buf.getvalue()
             if raw_source and not profile.get("has_photo_blob"):
                 compressed = await asyncio.to_thread(_compress_source_photo_sync, raw_source)
-                db.update_profile(profile_id, photo_bytes=compressed)
+                await asyncio.to_thread(db.update_profile, profile_id, photo_bytes=compressed)
                 raw_source = compressed
         except Exception as exc:
             logger.info("file_id для анкеты #%s недоступен (%s), читаем фото из БД...", profile_id, exc)
-            raw_source = db.get_profile_photo_bytes(profile_id)
+            raw_source = await asyncio.to_thread(db.get_profile_photo_bytes, profile_id)
 
     if not raw_source:
         raise RuntimeError(f"Фото для анкеты #{profile_id} не найдено ни в Telegram, ни в БД")
@@ -888,7 +934,7 @@ async def _get_profile_raw_source(bot: Bot, file_id: str, profile: dict) -> byte
     return raw_source
 
 
-async def build_watermarked_input_file(
+async def build_watermarked_media(
     bot: Bot,
     file_id: str,
     profile: dict,
@@ -897,10 +943,15 @@ async def build_watermarked_input_file(
     views_count: int = 0,
     pos_line: str = "",
     is_fav: bool = False,
-) -> BufferedInputFile:
+) -> str | BufferedInputFile:
     profile_id = int(profile["id"])
-    # views_count и pos_line вынесены в caption, чтобы не сбрасывать кэш картинки при каждом просмотре
     cache_key = (profile_id, user_id, can_view, bool(is_fav))
+    now = time.monotonic()
+
+    cached_fid = _RENDERED_FILE_ID_CACHE.get(cache_key)
+    if cached_fid and cached_fid[1] > now:
+        return cached_fid[0]
+
     if cache_key not in _WATERMARK_CACHE:
         async with _WATERMARK_SEMAPHORE:
             if cache_key not in _WATERMARK_CACHE:
@@ -933,6 +984,19 @@ async def build_watermarked_input_file(
     return BufferedInputFile(_WATERMARK_CACHE[cache_key], filename=f"p{profile_id}_u{user_id}.jpg")
 
 
+def _remember_sent_photo_file_id(
+    cache_key: tuple[int, int, bool, bool],
+    sent_message: Optional[Message],
+) -> None:
+    if not sent_message or not sent_message.photo:
+        return
+    fid = sent_message.photo[-1].file_id
+    if fid:
+        _RENDERED_FILE_ID_CACHE[cache_key] = (fid, time.monotonic() + 3600.0)
+        if len(_RENDERED_FILE_ID_CACHE) > 1500:
+            _RENDERED_FILE_ID_CACHE.pop(next(iter(_RENDERED_FILE_ID_CACHE)))
+
+
 def _build_profile_caption(views_count: int, pos_line: str) -> str:
     parts = [f"👁 Просмотров: <b>{views_count}</b>"]
     if pos_line:
@@ -942,9 +1006,11 @@ def _build_profile_caption(views_count: int, pos_line: str) -> str:
 
 def invalidate_profile_cache(profile_id: int) -> None:
     _SOURCE_PHOTO_CACHE.pop(profile_id, None)
-    keys_to_drop = [k for k in _WATERMARK_CACHE if k[0] == profile_id]
-    for k in keys_to_drop:
+    _invalidate_catalog_cache()
+    for k in [key for key in _WATERMARK_CACHE if key[0] == profile_id]:
         _WATERMARK_CACHE.pop(k, None)
+    for k in [key for key in _RENDERED_FILE_ID_CACHE if key[0] == profile_id]:
+        _RENDERED_FILE_ID_CACHE.pop(k, None)
 
 
 # ======================== ЕДИНОЕ ОКНО И АВТООЧИСТКА СООБЩЕНИЙ ========================
@@ -1191,15 +1257,15 @@ def get_notified_admin_ids() -> list[int]:
 
 # ======================== КАРТОЧКА АНКЕТЫ, ИЗБРАННОЕ И ФИЛЬТР ПО ГОРОДУ ========================
 
-async def build_profile_keyboard(
-    bot: Bot,
+def build_profile_keyboard_sync(
     profile: dict,
     user_id: int,
+    can_view: bool,
+    has_full: bool,
     is_fav: bool = False,
     filter_city: Optional[str] = None,
 ) -> InlineKeyboardMarkup:
     pid = int(profile["id"])
-    can_view = db.can_view_contact(user_id=user_id, profile_id=pid)
 
     rows: list[list[InlineKeyboardButton]] = [
         [
@@ -1220,7 +1286,7 @@ async def build_profile_keyboard(
     ]
 
     if can_view:
-        tg_url = await resolve_profile_contact_url(bot=bot, profile=profile)
+        tg_url = get_profile_contact_url_fast(profile)
         if tg_url:
             rows.append([
                 InlineKeyboardButton(
@@ -1242,7 +1308,7 @@ async def build_profile_keyboard(
                 callback_data=f"buy_contact:one:{pid}",
             )
         ])
-        if not db.has_full_access(user_id):
+        if not has_full:
             rows.append([
                 InlineKeyboardButton(
                     text="⭐️ Полный доступ ко всем",
@@ -1301,6 +1367,43 @@ async def send_donate_to_user(bot: Bot, user_id: int, donate_text: str) -> int:
     return sent.message_id
 
 
+def _pick_adjacent_profile_sync(
+    current_id: Optional[int],
+    direction: str,
+    city: Optional[str],
+) -> Optional[dict]:
+    ids = _get_cached_catalog_ids(city=city)
+    if not ids:
+        return None
+    if current_id is None or current_id not in ids:
+        chosen_id = ids[0] if direction == "next" else ids[-1]
+    else:
+        idx = ids.index(current_id)
+        chosen_id = ids[(idx + 1) % len(ids)] if direction == "next" else ids[(idx - 1) % len(ids)]
+    return db.get_profile_by_id(chosen_id)
+
+
+def _load_profile_render_context_sync(
+    user_id: int,
+    profile_id: int,
+    filter_city: Optional[str],
+    record_view: bool,
+) -> tuple[int, bool, bool, str]:
+    if record_view:
+        views_count = db.log_view(user_id=user_id, profile_id=profile_id)
+        db.set_last_viewed_profile_id(user_id, profile_id)
+    else:
+        views_count = max(1, db.get_user_profile_views_count(user_id, profile_id))
+
+    fast = _get_user_fast_state(user_id)
+    can_view = _can_view_contact_fast(user_id=user_id, profile_id=profile_id, fast_state=fast)
+    ids = _get_cached_catalog_ids(city=filter_city)
+    total = len(ids)
+    pos_line = f"{ids.index(profile_id) + 1} из {total}" if total > 0 and profile_id in ids else ""
+    is_fav = db.is_favorite(user_id=user_id, profile_id=profile_id)
+    return views_count, can_view, bool(fast.get("has_full")), pos_line, is_fav  # type: ignore[return-value]
+
+
 async def send_or_edit_profile(
     target: Message | CallbackQuery,
     bot: Bot,
@@ -1309,11 +1412,13 @@ async def send_or_edit_profile(
     edit_existing: bool = False,
     replace_previous: bool = False,
 ) -> None:
+    if isinstance(target, CallbackQuery):
+        await safe_callback_answer(target)
+
     chat_id = target.message.chat.id if isinstance(target, CallbackQuery) and target.message else target.chat.id
 
-    await delete_previous_system_message(bot, user_id)
-
     if not profile:
+        await delete_previous_system_message(bot, user_id)
         text = "Анкета не найдена или каталог пока пуст."
         if isinstance(target, CallbackQuery):
             await safe_callback_answer(target, text, show_alert=True)
@@ -1327,26 +1432,29 @@ async def send_or_edit_profile(
             )
         return
 
-    if isinstance(target, CallbackQuery):
-        await safe_callback_answer(target)
+    _spawn_background(delete_previous_system_message(bot, user_id))
 
     profile_id = int(profile["id"])
-    views_count = db.log_view(user_id=user_id, profile_id=profile_id)
-    db.set_last_viewed_profile_id(user_id, profile_id)
-    can_view = db.can_view_contact(user_id=user_id, profile_id=profile_id)
-    filter_city = db.get_user_filter_city(user_id)
-    pos_idx, pos_total = db.get_profile_position(profile_id=profile_id, city=filter_city)
-    pos_line = f"{pos_idx} из {pos_total}" if pos_idx > 0 and pos_total > 0 else ""
-    is_fav = db.is_favorite(user_id=user_id, profile_id=profile_id)
-    kb = await build_profile_keyboard(
-        bot=bot,
+    fast_state = _get_user_fast_state(user_id)
+    filter_city = fast_state.get("filter_city")
+
+    views_count, can_view, has_full, pos_line, is_fav = await asyncio.to_thread(
+        _load_profile_render_context_sync,
+        user_id,
+        profile_id,
+        filter_city,
+        True,
+    )
+
+    kb = build_profile_keyboard_sync(
         profile=profile,
         user_id=user_id,
+        can_view=can_view,
+        has_full=has_full,
         is_fav=is_fav,
         filter_city=filter_city,
     )
 
-    uinfo = db.get_user_info(user_id) or {}
     city_tag = f" [{filter_city}]" if filter_city else ""
     await log_client_activity(
         bot=bot,
@@ -1356,12 +1464,14 @@ async def send_or_edit_profile(
             f"({html.escape(str(profile.get('name') or '—'))}, {html.escape(str(profile.get('city') or '—'))}{html.escape(city_tag)}) "
             f"#{views_count} | {'🔓' if can_view else '🔒'}"
         ),
-        username=uinfo.get("username"),
-        first_name=uinfo.get("first_name"),
+        username=fast_state.get("username"),
+        first_name=fast_state.get("first_name"),
     )
 
+    cache_key = (profile_id, user_id, can_view, bool(is_fav))
+
     try:
-        photo_file = await build_watermarked_input_file(
+        photo_media = await build_watermarked_media(
             bot=bot,
             file_id=profile["photo_file_id"],
             profile=profile,
@@ -1382,13 +1492,17 @@ async def send_or_edit_profile(
     caption_text = _build_profile_caption(views_count=views_count, pos_line=pos_line)
 
     if isinstance(target, CallbackQuery) and edit_existing and target.message and target.message.photo:
-        with contextlib.suppress(Exception):
-            await target.message.edit_media(
-                media=InputMediaPhoto(media=photo_file, caption=caption_text, parse_mode="HTML"),
+        try:
+            edited = await target.message.edit_media(
+                media=InputMediaPhoto(media=photo_media, caption=caption_text, parse_mode="HTML"),
                 reply_markup=kb,
             )
+            if isinstance(edited, Message):
+                _remember_sent_photo_file_id(cache_key, edited)
             db.set_last_catalog_msg_id(user_id, target.message.message_id)
             return
+        except Exception:
+            pass
 
     if replace_previous:
         await delete_previous_catalog_message(bot, user_id=user_id)
@@ -1396,12 +1510,13 @@ async def send_or_edit_profile(
     with contextlib.suppress(TelegramForbiddenError, TelegramBadRequest):
         sent = await bot.send_photo(
             chat_id=chat_id,
-            photo=photo_file,
+            photo=photo_media,
             caption=caption_text,
             parse_mode="HTML",
             reply_markup=kb,
             protect_content=True,
         )
+        _remember_sent_photo_file_id(cache_key, sent)
         db.set_last_catalog_msg_id(user_id, sent.message_id)
 
 
@@ -1410,31 +1525,40 @@ async def refresh_user_active_profile_window(
     user_id: int,
     priority_profile_id: Optional[int] = None,
 ) -> bool:
+    _invalidate_user_fast_cache(user_id)
     win = db.get_user_window_state(user_id)
     cat_msg_id = win.get("last_catalog_msg_id")
     target_pid = priority_profile_id or win.get("last_viewed_profile_id")
     filter_city = win.get("filter_city")
-    profile = db.get_profile_by_id(int(target_pid)) if target_pid else db.get_adjacent_profile(None, "next", city=filter_city)
+    profile = (
+        db.get_profile_by_id(int(target_pid))
+        if target_pid
+        else _pick_adjacent_profile_sync(None, "next", city=filter_city)
+    )
     if not profile:
         return False
 
     pid = int(profile["id"])
     db.set_last_viewed_profile_id(user_id, pid)
-    views_count = max(1, db.get_user_profile_views_count(user_id, pid))
-    can_view = db.can_view_contact(user_id=user_id, profile_id=pid)
-    pos_idx, pos_total = db.get_profile_position(profile_id=pid, city=filter_city)
-    pos_line = f"{pos_idx} из {pos_total}" if pos_idx > 0 and pos_total > 0 else ""
-    is_fav = db.is_favorite(user_id=user_id, profile_id=pid)
-    kb = await build_profile_keyboard(
-        bot=bot,
+    views_count, can_view, has_full, pos_line, is_fav = await asyncio.to_thread(
+        _load_profile_render_context_sync,
+        user_id,
+        pid,
+        filter_city,
+        False,
+    )
+    kb = build_profile_keyboard_sync(
         profile=profile,
         user_id=user_id,
+        can_view=can_view,
+        has_full=has_full,
         is_fav=is_fav,
         filter_city=filter_city,
     )
+    cache_key = (pid, user_id, can_view, bool(is_fav))
 
     try:
-        photo_file = await build_watermarked_input_file(
+        photo_media = await build_watermarked_media(
             bot=bot,
             file_id=profile["photo_file_id"],
             profile=profile,
@@ -1451,12 +1575,14 @@ async def refresh_user_active_profile_window(
 
     if cat_msg_id:
         try:
-            await bot.edit_message_media(
+            edited = await bot.edit_message_media(
                 chat_id=user_id,
                 message_id=int(cat_msg_id),
-                media=InputMediaPhoto(media=photo_file, caption=caption_text, parse_mode="HTML"),
+                media=InputMediaPhoto(media=photo_media, caption=caption_text, parse_mode="HTML"),
                 reply_markup=kb,
             )
+            if isinstance(edited, Message):
+                _remember_sent_photo_file_id(cache_key, edited)
             return True
         except Exception:
             await delete_previous_catalog_message(bot, user_id)
@@ -1464,12 +1590,13 @@ async def refresh_user_active_profile_window(
     try:
         sent = await bot.send_photo(
             chat_id=user_id,
-            photo=photo_file,
+            photo=photo_media,
             caption=caption_text,
             parse_mode="HTML",
             reply_markup=kb,
             protect_content=True,
         )
+        _remember_sent_photo_file_id(cache_key, sent)
         db.set_last_catalog_msg_id(user_id, sent.message_id)
         return True
     except Exception:
@@ -1719,8 +1846,8 @@ async def background_backup_loop(bot: Bot) -> None:
 dp = Dispatcher()
 dp.message.middleware(ClientActionLogMiddleware())
 dp.callback_query.middleware(ClientActionLogMiddleware())
-dp.message.middleware(AntiFloodMiddleware(rate_limit=0.65, burst_limit=8, ban_seconds=15.0))
-dp.callback_query.middleware(AntiFloodMiddleware(rate_limit=0.45, burst_limit=10, ban_seconds=15.0))
+dp.message.middleware(AntiFloodMiddleware(rate_limit=0.55, burst_limit=8, ban_seconds=15.0))
+dp.callback_query.middleware(AntiFloodMiddleware(rate_limit=0.35, burst_limit=10, ban_seconds=15.0))
 
 
 # ======================== ПРИВЯЗКА ФОРУМА И ДОСТУПОВ ========================
@@ -1811,7 +1938,7 @@ async def cb_vip_recheck(callback: CallbackQuery, bot: Bot) -> None:
     profile = (
         db.get_profile_by_id(int(start_arg))
         if start_arg.isdigit()
-        else db.get_adjacent_profile(current_id=None, direction="next", city=filter_city)
+        else _pick_adjacent_profile_sync(current_id=None, direction="next", city=filter_city)
     )
     await send_or_edit_profile(
         callback,
@@ -1841,12 +1968,16 @@ async def cmd_cancel(message: Message, state: FSMContext, bot: Bot) -> None:
         await message.answer("Действие отменено.", reply_markup=get_main_reply_keyboard(message.from_user.id))
         return
 
-    await delete_user_message_silently(message)
+    _spawn_background(delete_user_message_silently(message))
     if not await ensure_vip_access_or_deny(message, bot=bot):
         return
     filter_city = db.get_user_filter_city(message.from_user.id)
     last_pid = db.get_last_viewed_profile_id(message.from_user.id)
-    profile = db.get_profile_by_id(last_pid) if last_pid else db.get_adjacent_profile(None, "next", city=filter_city)
+    profile = (
+        db.get_profile_by_id(last_pid)
+        if last_pid
+        else _pick_adjacent_profile_sync(None, "next", city=filter_city)
+    )
     await send_or_edit_profile(
         message,
         bot=bot,
@@ -1866,7 +1997,8 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext,
     if not user or message.chat.type != "private":
         return
 
-    await delete_user_message_silently(message)
+    _spawn_background(delete_user_message_silently(message))
+    _invalidate_user_fast_cache(user.id)
 
     is_new, profile_changed = db.upsert_user(user_id=user.id, username=user.username, first_name=user.first_name)
     args = (command.args or "").strip().lstrip("#")
@@ -1955,7 +2087,7 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext,
         return
 
     filter_city = db.get_user_filter_city(user.id)
-    first_profile = db.get_adjacent_profile(current_id=None, direction="next", city=filter_city)
+    first_profile = _pick_adjacent_profile_sync(current_id=None, direction="next", city=filter_city)
     await send_or_edit_profile(
         message,
         bot=bot,
@@ -1971,12 +2103,12 @@ async def btn_catalog(message: Message, state: FSMContext, bot: Bot) -> None:
     await state.clear()
     if not message.from_user or message.chat.type != "private":
         return
-    await delete_user_message_silently(message)
+    _spawn_background(delete_user_message_silently(message))
     if not await ensure_vip_access_or_deny(message, bot=bot):
         return
 
     filter_city = db.get_user_filter_city(message.from_user.id)
-    first_profile = db.get_adjacent_profile(current_id=None, direction="next", city=filter_city)
+    first_profile = _pick_adjacent_profile_sync(current_id=None, direction="next", city=filter_city)
     await send_or_edit_profile(
         message,
         bot=bot,
@@ -1992,7 +2124,7 @@ async def btn_city_filter(message: Message, state: FSMContext, bot: Bot) -> None
     await state.clear()
     if not message.from_user or message.chat.type != "private":
         return
-    await delete_user_message_silently(message)
+    _spawn_background(delete_user_message_silently(message))
     if not await ensure_vip_access_or_deny(message, bot=bot):
         return
     await _send_city_filter_menu(message, bot=bot, user_id=message.from_user.id)
@@ -2021,8 +2153,9 @@ async def cb_city_set(callback: CallbackQuery, bot: Bot) -> None:
         return
     chosen_city = cities[int(idx_str)]["city"]
     db.set_user_filter_city(callback.from_user.id, chosen_city)
+    _invalidate_user_fast_cache(callback.from_user.id)
     await safe_callback_answer(callback, f"Город: {chosen_city}")
-    first_in_city = db.get_adjacent_profile(current_id=None, direction="next", city=chosen_city)
+    first_in_city = _pick_adjacent_profile_sync(current_id=None, direction="next", city=chosen_city)
     await send_or_edit_profile(
         callback,
         bot=bot,
@@ -2040,9 +2173,10 @@ async def cb_city_reset(callback: CallbackQuery, bot: Bot) -> None:
     if not await ensure_vip_access_or_deny(callback, bot=bot):
         return
     db.set_user_filter_city(callback.from_user.id, None)
+    _invalidate_user_fast_cache(callback.from_user.id)
     await safe_callback_answer(callback, "Фильтр по городу сброшен")
     cur_pid = db.get_last_viewed_profile_id(callback.from_user.id)
-    prof = db.get_profile_by_id(cur_pid) if cur_pid else db.get_adjacent_profile(None, "next", city=None)
+    prof = db.get_profile_by_id(cur_pid) if cur_pid else _pick_adjacent_profile_sync(None, "next", city=None)
     await send_or_edit_profile(
         callback,
         bot=bot,
@@ -2057,7 +2191,7 @@ async def btn_favorites(message: Message, state: FSMContext, bot: Bot) -> None:
     await state.clear()
     if not message.from_user or message.chat.type != "private":
         return
-    await delete_user_message_silently(message)
+    _spawn_background(delete_user_message_silently(message))
     if not await ensure_vip_access_or_deny(message, bot=bot):
         return
     await _send_favorites_menu(bot=bot, user_id=message.from_user.id)
@@ -2096,17 +2230,23 @@ async def cb_favorites_action(callback: CallbackQuery, bot: Bot) -> None:
 async def cb_navigate(callback: CallbackQuery, bot: Bot) -> None:
     if not callback.from_user or not callback.data:
         return
+    await safe_callback_answer(callback)
     if not await ensure_vip_access_or_deny(callback, bot=bot):
         return
 
     parts = callback.data.split(":")
     if len(parts) != 3:
-        await safe_callback_answer(callback)
         return
     _, direction, current_id_str = parts
     current_id = int(current_id_str) if current_id_str.isdigit() else None
-    filter_city = db.get_user_filter_city(callback.from_user.id)
-    next_profile = db.get_adjacent_profile(current_id=current_id, direction=direction, city=filter_city)
+    fast_state = _get_user_fast_state(callback.from_user.id)
+    filter_city = fast_state.get("filter_city")
+    next_profile = await asyncio.to_thread(
+        _pick_adjacent_profile_sync,
+        current_id,
+        direction,
+        filter_city,
+    )
 
     if not next_profile:
         await safe_callback_answer(callback, "Анкет пока нет", show_alert=False)
@@ -2129,7 +2269,7 @@ async def start_search_prompt(event: Message | CallbackQuery, state: FSMContext,
     if not event.from_user:
         return
     if isinstance(event, Message):
-        await delete_user_message_silently(event)
+        _spawn_background(delete_user_message_silently(event))
     else:
         await safe_callback_answer(event)
     if not await ensure_vip_access_or_deny(event, bot=bot):
@@ -2149,7 +2289,7 @@ async def start_search_prompt(event: Message | CallbackQuery, state: FSMContext,
 async def fsm_search_number(message: Message, state: FSMContext, bot: Bot) -> None:
     if not message.from_user:
         return
-    await delete_user_message_silently(message)
+    _spawn_background(delete_user_message_silently(message))
     if not await ensure_vip_access_or_deny(message, bot=bot):
         await state.clear()
         return
@@ -2196,7 +2336,7 @@ async def fsm_search_number(message: Message, state: FSMContext, bot: Bot) -> No
 async def cmd_profile_by_id(message: Message, command: CommandObject, bot: Bot) -> None:
     if not message.from_user:
         return
-    await delete_user_message_silently(message)
+    _spawn_background(delete_user_message_silently(message))
     if not await ensure_vip_access_or_deny(message, bot=bot):
         return
 
@@ -2254,6 +2394,7 @@ async def _forward_receipt_to_admins(message: Message, bot: Bot) -> bool:
         return False
 
     _, profile_changed = db.upsert_user(user.id, user.username, user.first_name)
+    _invalidate_user_fast_cache(user.id)
     if profile_changed:
         await sync_user_topic_title_if_changed(bot=bot, user_id=user.id, username=user.username, first_name=user.first_name)
 
@@ -2304,9 +2445,10 @@ async def client_request_donate(message: Message, bot: Bot) -> None:
     user = message.from_user
     if not user:
         return
-    await delete_user_message_silently(message)
+    _spawn_background(delete_user_message_silently(message))
 
     _, profile_changed = db.upsert_user(user.id, user.username, user.first_name)
+    _invalidate_user_fast_cache(user.id)
     if profile_changed:
         await sync_user_topic_title_if_changed(bot=bot, user_id=user.id, username=user.username, first_name=user.first_name)
 
@@ -2368,9 +2510,10 @@ async def user_request_contact_purchase(event: Message | CallbackQuery, bot: Bot
     if not user:
         return
     if isinstance(event, Message):
-        await delete_user_message_silently(event)
+        _spawn_background(delete_user_message_silently(event))
 
     _, profile_changed = db.upsert_user(user.id, user.username, user.first_name)
+    _invalidate_user_fast_cache(user.id)
     if profile_changed:
         await sync_user_topic_title_if_changed(bot=bot, user_id=user.id, username=user.username, first_name=user.first_name)
 
@@ -2485,7 +2628,7 @@ async def fsm_receive_payment_receipt(message: Message, state: FSMContext, bot: 
         await state.clear()
         return
 
-    await delete_user_message_silently(message)
+    _spawn_background(delete_user_message_silently(message))
 
     if not message.photo and not message.document:
         await log_client_activity(
@@ -2560,7 +2703,7 @@ async def start_msg_admin(event: Message | CallbackQuery, state: FSMContext, bot
     if not user:
         return
     if isinstance(event, Message):
-        await delete_user_message_silently(event)
+        _spawn_background(delete_user_message_silently(event))
     else:
         await safe_callback_answer(event)
 
@@ -2595,9 +2738,10 @@ async def fsm_msg_admin_send(message: Message, state: FSMContext, bot: Bot) -> N
         await state.clear()
         return
 
-    await delete_user_message_silently(message)
+    _spawn_background(delete_user_message_silently(message))
 
     _, profile_changed = db.upsert_user(message.from_user.id, message.from_user.username, message.from_user.first_name)
+    _invalidate_user_fast_cache(message.from_user.id)
     if profile_changed:
         await sync_user_topic_title_if_changed(
             bot=bot,
@@ -3220,6 +3364,7 @@ async def cb_admin_delete_card(callback: CallbackQuery, bot: Bot) -> None:
 
 async def _grant_full_and_cleanup_card(bot: Bot, uid: int) -> tuple[bool, bool]:
     db.set_full_access(uid, True)
+    _invalidate_user_fast_cache(uid)
     _, card_deleted = await clear_user_ephemeral_messages(
         bot=bot,
         user_id=uid,
@@ -3240,6 +3385,7 @@ async def _grant_full_and_cleanup_card(bot: Bot, uid: int) -> tuple[bool, bool]:
 
 async def _grant_single_and_cleanup_card(bot: Bot, uid: int, profile_id: int) -> tuple[bool, bool]:
     db.grant_single_profile_contact(uid, profile_id)
+    _invalidate_user_fast_cache(uid)
     _, card_deleted = await clear_user_ephemeral_messages(
         bot=bot,
         user_id=uid,
@@ -3394,6 +3540,7 @@ async def cb_quick_revoke_full(callback: CallbackQuery, bot: Bot) -> None:
     uid = int(uid_str)
     await safe_callback_answer(callback, f"Снимаем доступ: {uid}...")
     db.set_full_access(uid, False)
+    _invalidate_user_fast_cache(uid)
     with contextlib.suppress(Exception):
         has_access = await is_user_in_vip_channel(bot=bot, user_id=uid)
         await bot.send_message(
@@ -3629,6 +3776,7 @@ async def fsm_revoke_full_finish(message: Message, state: FSMContext, bot: Bot) 
         return
     await state.clear()
     db.set_full_access(uid, False)
+    _invalidate_user_fast_cache(uid)
     with contextlib.suppress(Exception):
         has_access = await is_user_in_vip_channel(bot=bot, user_id=uid)
         await bot.send_message(
@@ -3720,6 +3868,7 @@ async def fsm_revoke_single_finish(message: Message, state: FSMContext, bot: Bot
     pid = int(parts[1].lstrip("#"))
     await state.clear()
     db.revoke_single_profile_contact(uid, pid)
+    _invalidate_user_fast_cache(uid)
     await refresh_user_active_profile_window(bot=bot, user_id=uid, priority_profile_id=pid)
     kb = get_main_reply_keyboard(message.from_user.id) if message.chat.type == "private" else None
     await message.answer(f"🔒 Доступ к анкете <b>#{pid}</b> закрыт для <code>{uid}</code>.", parse_mode="HTML", reply_markup=kb)
@@ -4081,6 +4230,9 @@ async def cb_reset_db_confirm(callback: CallbackQuery) -> None:
 
     _SOURCE_PHOTO_CACHE.clear()
     _WATERMARK_CACHE.clear()
+    _RENDERED_FILE_ID_CACHE.clear()
+    _USER_FAST_CACHE.clear()
+    _invalidate_catalog_cache()
     db.reset_all_data()
     await safe_callback_answer(callback, "База очищена", show_alert=True)
     if callback.message:
@@ -4811,7 +4963,7 @@ async def handle_direct_receipt_or_file(message: Message, state: FSMContext, bot
     if db.is_any_admin(user.id):
         return
 
-    await delete_user_message_silently(message)
+    _spawn_background(delete_user_message_silently(message))
 
     forwarded = await _forward_receipt_to_admins(message=message, bot=bot)
     if forwarded:
@@ -4835,7 +4987,7 @@ async def handle_private_fallback(message: Message, state: FSMContext, bot: Bot)
     if db.is_any_admin(user.id):
         return
 
-    await delete_user_message_silently(message)
+    _spawn_background(delete_user_message_silently(message))
     if not await ensure_vip_access_or_deny(message, bot=bot):
         return
 
@@ -4872,7 +5024,11 @@ async def handle_private_fallback(message: Message, state: FSMContext, bot: Bot)
             )
         filter_city = db.get_user_filter_city(user.id)
         last_pid = db.get_last_viewed_profile_id(user.id)
-        profile = db.get_profile_by_id(last_pid) if last_pid else db.get_adjacent_profile(None, "next", city=filter_city)
+        profile = (
+            db.get_profile_by_id(last_pid)
+            if last_pid
+            else _pick_adjacent_profile_sync(None, "next", city=filter_city)
+        )
         await send_or_edit_profile(
             message,
             bot=bot,
