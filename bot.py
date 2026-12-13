@@ -868,7 +868,7 @@ async def build_watermarked_input_file(
                 title_line = f"Анкета #{profile_id} — {name}{fav_mark}"
                 city_line = f"Город: {city}"
                 status_line = (
-                    "Контакт открыт — нажмите «Написать девушке» ниже"
+                    "Контакт открыт"
                     if can_view
                     else "Контакт закрыт — купите контакт или полный доступ"
                 )
