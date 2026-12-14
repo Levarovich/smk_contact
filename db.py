@@ -1,8 +1,11 @@
+import logging
 import os
 import sqlite3
+import threading
+import time
 from datetime import datetime, timedelta
-from typing import Optional
-
+from typing import Any, Callable, Optional, TypeVar
+ 
 try:
     import psycopg2
     import psycopg2.extras
@@ -10,8 +13,20 @@ try:
 except ImportError:
     psycopg2 = None  # type: ignore[assignment]
     pg_pool = None  # type: ignore[assignment]
-
-
+ 
+T = TypeVar("T")
+ 
+logger = logging.getLogger(__name__)
+ 
+# Пинговать соединение, только если оно простаивало дольше (сек)
+PING_AFTER_IDLE = 60.0
+# Запросы медленнее этого порога логируются как WARNING (раньше INFO на КАЖДЫЙ запрос — шум и лишний I/O)
+SLOW_QUERY_SEC = 0.25
+PG_MAX_CONN = 12
+# Сколько ждать свободный слот соединения, прежде чем сдаться
+CONN_WAIT_TIMEOUT = 30.0
+ 
+ 
 def normalize_tg_link(raw: str) -> str:
     val = (raw or "").strip()
     if not val:
@@ -28,8 +43,8 @@ def normalize_tg_link(raw: str) -> str:
         return "https://" + val
     val = val.lstrip("@")
     return f"https://t.me/{val}"
-
-
+ 
+ 
 def extract_tg_user_id_from_link(tg_link: str) -> Optional[int]:
     val = (tg_link or "").strip()
     if val.isdigit():
@@ -39,8 +54,8 @@ def extract_tg_user_id_from_link(tg_link: str) -> Optional[int]:
         if tail.isdigit():
             return int(tail)
     return None
-
-
+ 
+ 
 class Database:
     def __init__(
         self,
@@ -52,41 +67,90 @@ class Database:
         self.database_url = (os.getenv("DATABASE_URL") or "").strip()
         if self.database_url.startswith("postgres://"):
             self.database_url = "postgresql://" + self.database_url[len("postgres://"):]
-
+ 
         self.use_pg = bool(self.database_url)
         if self.use_pg and (psycopg2 is None or pg_pool is None):
             raise RuntimeError("Задан DATABASE_URL, но не установлен psycopg2-binary в requirements.txt")
-
+ 
         self.primary_admin_id = int(primary_admin_id or 0)
         self.backup_admin_id = int(backup_admin_id or 0)
         self._pg_pool = None
-
+        self._last_used: dict[int, float] = {}
+ 
+        # ThreadedConnectionPool НЕ ждёт свободного соединения, а сразу кидает PoolError.
+        # Семафор по размеру пула превращает "пул исчерпан" в обычную очередь ожидания.
+        self._conn_slots = threading.BoundedSemaphore(PG_MAX_CONN if self.use_pg else 16)
+ 
+        self._settings_cache: dict[str, tuple[Any, float]] = {}
+        self._profile_meta_cache: dict[int, tuple[Optional[dict], float]] = {}
+        self._catalog_ids_cache: dict[str, tuple[list[int], float]] = {}
+ 
         if self.use_pg:
-            self._pg_pool = pg_pool.SimpleConnectionPool(
-                minconn=1,
-                maxconn=10,
+            # minconn=4: пул закрывает лишние простаивающие соединения сверх minconn
+            self._pg_pool = pg_pool.ThreadedConnectionPool(
+                minconn=4,
+                maxconn=PG_MAX_CONN,
                 dsn=self.database_url,
                 cursor_factory=psycopg2.extras.RealDictCursor,
                 connect_timeout=10,
                 keepalives=1,
-                keepalives_idle=30,
-                keepalives_interval=10,
-                keepalives_count=5,
+                keepalives_idle=20,
+                keepalives_interval=5,
+                keepalives_count=3,
             )
-
+ 
         self._init_db()
-
+ 
+    def _invalidate_setting_cache(self, key: Optional[str] = None) -> None:
+        if key is None:
+            self._settings_cache.clear()
+        else:
+            self._settings_cache.pop(key, None)
+ 
+    def invalidate_profile_meta_cache(self, profile_id: Optional[int] = None) -> None:
+        if profile_id is None:
+            self._profile_meta_cache.clear()
+        else:
+            self._profile_meta_cache.pop(int(profile_id), None)
+        self._catalog_ids_cache.clear()
+ 
+    def _is_pg_conn_alive(self, conn) -> bool:
+        if conn is None or getattr(conn, "closed", 0):
+            return False
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+            if conn.get_transaction_status() == psycopg2.extensions.TRANSACTION_STATUS_INTRANS:
+                conn.rollback()
+            return True
+        except Exception:
+            return False
+ 
     def _get_conn(self):
         if self.use_pg and self._pg_pool is not None:
-            conn = self._pg_pool.getconn()
-            if getattr(conn, "closed", 0):
-                self._pg_pool.putconn(conn, close=True)
+            for _ in range(3):
                 conn = self._pg_pool.getconn()
-            return conn
+                idle = time.monotonic() - self._last_used.get(id(conn), 0.0)
+                if not conn.closed and (idle < PING_AFTER_IDLE or self._is_pg_conn_alive(conn)):
+                    return conn
+                self._last_used.pop(id(conn), None)
+                try:
+                    self._pg_pool.putconn(conn, close=True)
+                except Exception:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            return self._pg_pool.getconn()
+ 
         conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
+        # WAL включается один раз в _init_db (хранится в файле), эти параметры — на каждое соединение
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
         return conn
-
+ 
     def _put_conn(self, conn, close: bool = False) -> None:
         if conn is None:
             return
@@ -94,10 +158,17 @@ class Database:
             try:
                 if not close and not getattr(conn, "closed", 0) and getattr(conn, "info", None):
                     status = conn.get_transaction_status()
-                    if status == psycopg2.extensions.TRANSACTION_STATUS_INERROR:
+                    if status in (
+                        psycopg2.extensions.TRANSACTION_STATUS_INTRANS,
+                        psycopg2.extensions.TRANSACTION_STATUS_INERROR,
+                    ):
                         conn.rollback()
             except Exception:
                 close = True
+            if close:
+                self._last_used.pop(id(conn), None)
+            else:
+                self._last_used[id(conn)] = time.monotonic()
             try:
                 self._pg_pool.putconn(conn, close=close)
             except Exception:
@@ -110,42 +181,83 @@ class Database:
             conn.close()
         except Exception:
             pass
-
+ 
+    def _run_with_conn(self, fn: Callable[[Any], T], tx: bool = False) -> T:
+        """tx=True: все запросы внутри fn идут одной транзакцией (нужен conn.commit())."""
+        last_exc: Optional[Exception] = None
+        attempts = 2 if self.use_pg else 1
+        for attempt in range(attempts):
+            if not self._conn_slots.acquire(timeout=CONN_WAIT_TIMEOUT):
+                raise RuntimeError(f"Нет свободных соединений с БД дольше {CONN_WAIT_TIMEOUT:.0f}с")
+            started = time.monotonic()
+            conn = None
+            close_bad = False
+            try:
+                conn = self._get_conn()
+                if self.use_pg:
+                    conn.autocommit = not tx
+                result = fn(conn)
+                elapsed = time.monotonic() - started
+                if elapsed > SLOW_QUERY_SEC:
+                    logger.warning("Медленный запрос БД %s: %.3fs", fn.__qualname__, elapsed)
+                return result
+            except Exception as exc:
+                last_exc = exc
+                is_conn_error = bool(
+                    self.use_pg
+                    and psycopg2 is not None
+                    and isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError))
+                )
+                # Закрываем соединение только при сбое самого соединения.
+                # Прочие ошибки (IntegrityError и т.п.) — _put_conn сделает rollback и вернёт его в пул.
+                close_bad = is_conn_error or not self.use_pg
+                if is_conn_error and attempt + 1 < attempts:
+                    continue
+                raise
+            finally:
+                try:
+                    self._put_conn(conn, close=close_bad)
+                finally:
+                    self._conn_slots.release()
+        raise last_exc  # type: ignore[misc]
+ 
     def _connect(self):
         return self._get_conn()
-
+ 
     def _q(self, sql: str) -> str:
         return sql.replace("?", "%s") if self.use_pg else sql
-
+ 
     def _exec(self, conn, sql: str, params: tuple = ()):
         cur = conn.cursor()
         cur.execute(self._q(sql), params)
         return cur
-
+ 
     def _fetchone(self, conn, sql: str, params: tuple = ()) -> Optional[dict]:
         cur = self._exec(conn, sql, params)
         row = cur.fetchone()
         return dict(row) if row else None
-
+ 
     def _fetchall(self, conn, sql: str, params: tuple = ()) -> list[dict]:
         cur = self._exec(conn, sql, params)
         return [dict(r) for r in cur.fetchall()]
-
+ 
     def _adapt_bytes(self, data: Optional[bytes]):
         if data is None:
             return None
         if self.use_pg and psycopg2 is not None:
             return psycopg2.Binary(data)
         return data
-
+ 
     def _init_db(self) -> None:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> None:
+            if not self.use_pg:
+                # WAL: читатели не блокируют писателя и наоборот (бэкап/запись больше не вешают бота)
+                conn.execute("PRAGMA journal_mode=WAL")
+ 
             id_serial = "SERIAL PRIMARY KEY" if self.use_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
             bigint_type = "BIGINT" if self.use_pg else "INTEGER"
             blob_type = "BYTEA" if self.use_pg else "BLOB"
-
+ 
             self._exec(conn, f"""
                 CREATE TABLE IF NOT EXISTS users (
                     user_id {bigint_type} PRIMARY KEY,
@@ -168,7 +280,7 @@ class Database:
                 ucols = [r["name"] for r in self._fetchall(conn, "PRAGMA table_info(users)")]
                 if "filter_city" not in ucols:
                     self._exec(conn, "ALTER TABLE users ADD COLUMN filter_city TEXT")
-
+ 
             self._exec(conn, f"""
                 CREATE TABLE IF NOT EXISTS user_topics (
                     user_id {bigint_type} PRIMARY KEY,
@@ -206,7 +318,7 @@ class Database:
                     self._exec(conn, "ALTER TABLE profiles ADD COLUMN tg_user_id INTEGER")
                 if "photo_bytes" not in cols:
                     self._exec(conn, "ALTER TABLE profiles ADD COLUMN photo_bytes BLOB")
-
+ 
             self._exec(conn, f"""
                 CREATE TABLE IF NOT EXISTS profile_contacts_access (
                     user_id {bigint_type} NOT NULL,
@@ -256,12 +368,13 @@ class Database:
                     value TEXT
                 )
             """)
-
+ 
             self._exec(conn, "CREATE INDEX IF NOT EXISTS idx_views_user_profile ON views_log (user_id, profile_id)")
             self._exec(conn, "CREATE INDEX IF NOT EXISTS idx_views_profile_time ON views_log (profile_id, viewed_at)")
             self._exec(conn, "CREATE INDEX IF NOT EXISTS idx_activity_user_id ON activity_log (user_id, id)")
             self._exec(conn, "CREATE INDEX IF NOT EXISTS idx_favorites_user ON favorites (user_id)")
-
+            self._exec(conn, "CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username))")
+ 
             if self.primary_admin_id:
                 if self.use_pg:
                     self._exec(
@@ -276,43 +389,82 @@ class Database:
                         (str(self.primary_admin_id),),
                     )
             conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    # --- Права, форум и настройки ---
-
+ 
+        self._run_with_conn(_op, tx=True)
+ 
+    # --- Права, форум и настройки (с in-memory кэшем) ---
+ 
+    def _get_setting_cached(self, key: str, ttl: float = 15.0) -> Optional[str]:
+        now = time.monotonic()
+        hit = self._settings_cache.get(key)
+        if hit and hit[1] > now:
+            return hit[0]
+ 
+        def _op(conn) -> Optional[str]:
+            row = self._fetchone(conn, "SELECT value FROM settings WHERE key = ?", (key,))
+            return str(row["value"]) if row and row["value"] is not None else None
+ 
+        val = self._run_with_conn(_op)
+        self._settings_cache[key] = (val, now + ttl)
+        return val
+ 
+    def refresh_hot_settings(self) -> None:
+        """Одним запросом перечитывает все настройки в кэш.
+ 
+        Бот вызывает это в фоне каждые ~10с, поэтому get_active_admin_id/get_vip_channel_id/...
+        на горячем пути почти никогда не ходят в БД.
+        """
+        def _op(conn) -> dict:
+            rows = self._fetchall(conn, "SELECT key, value FROM settings")
+            return {str(r["key"]): r["value"] for r in rows}
+ 
+        data = self._run_with_conn(_op)
+        now = time.monotonic()
+        for key in (
+            "active_admin_id",
+            "vip_channel_id",
+            "vip_channel_url",
+            "admin_forum_id",
+            "card_template",
+            "donate_template",
+        ):
+            val = data.get(key)
+            self._settings_cache[key] = (str(val) if val is not None else None, now + 30.0)
+ 
+    def _set_setting(self, key: str, value: str) -> None:
+        def _op(conn) -> None:
+            self._upsert_setting(conn, key, value)
+            conn.commit()
+ 
+        self._run_with_conn(_op)
+        # Кэш обновляем ПОСЛЕ коммита (раньше инвалидация шла до него, и параллельный
+        # читатель мог закэшировать старое значение)
+        self._settings_cache[key] = (value, time.monotonic() + 20.0)
+ 
     def get_active_admin_id(self) -> int:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            row = self._fetchone(conn, "SELECT value FROM settings WHERE key = 'active_admin_id'")
-            if row and str(row["value"]).isdigit():
-                return int(row["value"])
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
+        val = self._get_setting_cached("active_admin_id", ttl=20.0)
+        if val and val.isdigit():
+            return int(val)
         return self.primary_admin_id
-
+ 
     def is_any_admin(self, user_id: int) -> bool:
         if not user_id:
             return False
-        admins = {self.primary_admin_id, self.backup_admin_id, self.get_active_admin_id()}
-        admins.discard(0)
-        return user_id in admins
-
+        if user_id == self.primary_admin_id or user_id == self.backup_admin_id:
+            return True
+        active = self.get_active_admin_id()
+        return bool(active and user_id == active)
+ 
     def can_manage_catalog_and_access(self, user_id: int) -> bool:
         if not user_id:
             return False
+        if user_id == self.primary_admin_id:
+            return True
         active = self.get_active_admin_id()
         if active:
-            return user_id == active or user_id == self.primary_admin_id
+            return user_id == active
         return self.is_any_admin(user_id)
-
+ 
     def _upsert_setting(self, conn, key: str, value: str) -> None:
         if self.use_pg:
             self._exec(
@@ -322,141 +474,71 @@ class Database:
             )
         else:
             self._exec(conn, "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
-
+ 
+    def takeover_admin(self, user_id: int) -> bool:
+        if not self.is_any_admin(user_id):
+            return False
+        self._set_setting("active_admin_id", str(user_id))
+        return True
+ 
     def failover_to_backup(self) -> int:
         target = self.backup_admin_id or self.primary_admin_id
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            self._upsert_setting(conn, "active_admin_id", str(target))
-            conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
+        self._set_setting("active_admin_id", str(target))
         return target
-
+ 
     def restore_primary_admin(self) -> int:
         target = self.primary_admin_id or self.backup_admin_id
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            self._upsert_setting(conn, "active_admin_id", str(target))
-            conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
+        if not target:
+            return 0
+        self._set_setting("active_admin_id", str(target))
         return target
-
+ 
     def get_vip_channel_id(self, default_id: int = 0) -> int:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            row = self._fetchone(conn, "SELECT value FROM settings WHERE key = 'vip_channel_id'")
-            if row and row["value"]:
-                try:
-                    return int(row["value"])
-                except ValueError:
-                    pass
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
+        val = self._get_setting_cached("vip_channel_id", ttl=20.0)
+        if val:
+            try:
+                return int(val)
+            except ValueError:
+                pass
         return default_id
-
+ 
     def set_vip_channel_id(self, channel_id: int) -> None:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            self._upsert_setting(conn, "vip_channel_id", str(channel_id))
-            conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+        self._set_setting("vip_channel_id", str(channel_id))
+ 
     def get_vip_channel_url(self, default_url: str = "") -> str:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            row = self._fetchone(conn, "SELECT value FROM settings WHERE key = 'vip_channel_url'")
-            if row and row["value"]:
-                return str(row["value"]).strip()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-        return default_url
-
+        val = self._get_setting_cached("vip_channel_url", ttl=20.0)
+        return val.strip() if val else default_url
+ 
     def set_vip_channel_url(self, url: str) -> None:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            self._upsert_setting(conn, "vip_channel_url", url.strip())
-            conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+        self._set_setting("vip_channel_url", url.strip())
+ 
     def get_admin_forum_id(self, default_id: int = 0) -> int:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            row = self._fetchone(conn, "SELECT value FROM settings WHERE key = 'admin_forum_id'")
-            if row and row["value"]:
-                try:
-                    return int(row["value"])
-                except ValueError:
-                    pass
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
+        val = self._get_setting_cached("admin_forum_id", ttl=20.0)
+        if val:
+            try:
+                return int(val)
+            except ValueError:
+                pass
         return default_id
-
+ 
     def set_admin_forum_id(self, forum_id: int) -> None:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            self._upsert_setting(conn, "admin_forum_id", str(forum_id))
-            conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+        self._set_setting("admin_forum_id", str(forum_id))
+ 
     # --- Топики супергруппы ---
-
+ 
     def get_user_topic(self, user_id: int, forum_id: int) -> Optional[int]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> Optional[int]:
             row = self._fetchone(
                 conn,
                 "SELECT thread_id FROM user_topics WHERE user_id = ? AND forum_id = ?",
                 (user_id, forum_id),
             )
             return int(row["thread_id"]) if row and row["thread_id"] else None
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def get_any_user_topic(self, user_id: int) -> Optional[tuple[int, int]]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> Optional[tuple[int, int]]:
             row = self._fetchone(
                 conn,
                 "SELECT forum_id, thread_id FROM user_topics WHERE user_id = ? LIMIT 1",
@@ -465,17 +547,13 @@ class Database:
             if row and row["forum_id"] and row["thread_id"]:
                 return int(row["forum_id"]), int(row["thread_id"])
             return None
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def set_user_topic(self, user_id: int, forum_id: int, thread_id: int) -> None:
         now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        def _op(conn) -> None:
             if self.use_pg:
                 self._exec(
                     conn,
@@ -495,70 +573,45 @@ class Database:
                     (user_id, forum_id, thread_id, now),
                 )
             conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        self._run_with_conn(_op)
+ 
     def delete_user_topic(self, user_id: int) -> None:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> None:
             self._exec(conn, "DELETE FROM user_topics WHERE user_id = ?", (user_id,))
             conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        self._run_with_conn(_op)
+ 
     def get_user_id_by_thread(self, forum_id: int, thread_id: int) -> Optional[int]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> Optional[int]:
             row = self._fetchone(
                 conn,
                 "SELECT user_id FROM user_topics WHERE forum_id = ? AND thread_id = ? LIMIT 1",
                 (forum_id, thread_id),
             )
             return int(row["user_id"]) if row else None
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    # --- Шаблон карты и окно пользователя ---
-
+ 
+        return self._run_with_conn(_op)
+ 
+    # --- Шаблоны карты / доната и окно пользователя ---
+ 
     def get_saved_card_template(self) -> Optional[str]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            row = self._fetchone(conn, "SELECT value FROM settings WHERE key = 'card_template'")
-            return row["value"] if row and row["value"] else None
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+        val = self._get_setting_cached("card_template", ttl=30.0)
+        return val if val else None
+ 
     def set_saved_card_template(self, text: str) -> None:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            self._upsert_setting(conn, "card_template", text)
-            conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+        self._set_setting("card_template", text)
+ 
+    def get_saved_donate_template(self) -> Optional[str]:
+        val = self._get_setting_cached("donate_template", ttl=30.0)
+        return val if val else None
+ 
+    def set_saved_donate_template(self, text: str) -> None:
+        self._set_setting("donate_template", text)
+ 
     def get_user_window_state(self, user_id: int) -> dict:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> dict:
             row = self._fetchone(
                 conn,
                 """SELECT last_catalog_msg_id, last_system_msg_id, last_payment_msg_id, last_viewed_profile_id, filter_city
@@ -574,142 +627,152 @@ class Database:
                     "filter_city": None,
                 }
             return row
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
+    def get_user_fast_payload(self, user_id: int) -> dict:
+        """Всё, что нужно горячему пути бота, ОДНИМ запросом (раньше было 3: window_state + user_info + has_full_access)."""
+        is_adm = self.is_any_admin(user_id)
+ 
+        def _op(conn) -> Optional[dict]:
+            return self._fetchone(
+                conn,
+                """SELECT username, first_name, has_access, filter_city, last_viewed_profile_id
+                   FROM users WHERE user_id = ?""",
+                (user_id,),
+            )
+ 
+        row = self._run_with_conn(_op) or {}
+        city = (row.get("filter_city") or "").strip() or None
+        return {
+            "filter_city": city,
+            "last_viewed_profile_id": row.get("last_viewed_profile_id"),
+            "has_full": bool(is_adm or row.get("has_access") == 1),
+            "username": row.get("username"),
+            "first_name": row.get("first_name"),
+        }
+ 
+    def get_user_access_flags(self, user_id: int) -> tuple[bool, bool]:
+        """(has_full, has_any_paid) одним запросом — для прогрева кэша прав в middleware."""
+        if self.is_any_admin(user_id):
+            return True, True
+ 
+        def _op(conn) -> Optional[dict]:
+            return self._fetchone(
+                conn,
+                """SELECT
+                       COALESCE((SELECT has_access FROM users WHERE user_id = ?), 0) AS has_full,
+                       EXISTS(SELECT 1 FROM profile_contacts_access WHERE user_id = ?) AS has_single""",
+                (user_id, user_id),
+            )
+ 
+        row = self._run_with_conn(_op) or {}
+        has_full = int(row.get("has_full") or 0) == 1
+        has_single = bool(row.get("has_single"))
+        return has_full, bool(has_full or has_single)
+ 
     def get_last_catalog_msg_id(self, user_id: int) -> Optional[int]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> Optional[int]:
             row = self._fetchone(conn, "SELECT last_catalog_msg_id FROM users WHERE user_id = ?", (user_id,))
             return int(row["last_catalog_msg_id"]) if row and row["last_catalog_msg_id"] else None
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def set_last_catalog_msg_id(self, user_id: int, msg_id: Optional[int]) -> None:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> None:
             self._exec(conn, "UPDATE users SET last_catalog_msg_id = ? WHERE user_id = ?", (msg_id, user_id))
             conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        self._run_with_conn(_op)
+ 
     def get_last_system_msg_id(self, user_id: int) -> Optional[int]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> Optional[int]:
             row = self._fetchone(conn, "SELECT last_system_msg_id FROM users WHERE user_id = ?", (user_id,))
             return int(row["last_system_msg_id"]) if row and row["last_system_msg_id"] else None
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def set_last_system_msg_id(self, user_id: int, msg_id: Optional[int]) -> None:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> None:
             self._exec(conn, "UPDATE users SET last_system_msg_id = ? WHERE user_id = ?", (msg_id, user_id))
             conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        self._run_with_conn(_op)
+ 
+    def pop_last_system_msg_id(self, user_id: int) -> Optional[int]:
+        """Читает и обнуляет last_system_msg_id за ОДНО обращение к пулу (раньше get + set = 2 захвата соединения)."""
+        def _op(conn) -> Optional[int]:
+            row = self._fetchone(conn, "SELECT last_system_msg_id FROM users WHERE user_id = ?", (user_id,))
+            old = int(row["last_system_msg_id"]) if row and row["last_system_msg_id"] else None
+            if old is not None:
+                self._exec(conn, "UPDATE users SET last_system_msg_id = NULL WHERE user_id = ?", (user_id,))
+                conn.commit()
+            return old
+ 
+        return self._run_with_conn(_op)
+ 
     def get_last_payment_msg_id(self, user_id: int) -> Optional[int]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> Optional[int]:
             row = self._fetchone(conn, "SELECT last_payment_msg_id FROM users WHERE user_id = ?", (user_id,))
             return int(row["last_payment_msg_id"]) if row and row["last_payment_msg_id"] else None
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def set_last_payment_msg_id(self, user_id: int, msg_id: Optional[int]) -> None:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> None:
             self._exec(conn, "UPDATE users SET last_payment_msg_id = ? WHERE user_id = ?", (msg_id, user_id))
             conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        self._run_with_conn(_op)
+ 
+    def pop_last_payment_msg_id(self, user_id: int) -> Optional[int]:
+        def _op(conn) -> Optional[int]:
+            row = self._fetchone(conn, "SELECT last_payment_msg_id FROM users WHERE user_id = ?", (user_id,))
+            old = int(row["last_payment_msg_id"]) if row and row["last_payment_msg_id"] else None
+            if old is not None:
+                self._exec(conn, "UPDATE users SET last_payment_msg_id = NULL WHERE user_id = ?", (user_id,))
+                conn.commit()
+            return old
+ 
+        return self._run_with_conn(_op)
+ 
     def get_last_viewed_profile_id(self, user_id: int) -> Optional[int]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> Optional[int]:
             row = self._fetchone(conn, "SELECT last_viewed_profile_id FROM users WHERE user_id = ?", (user_id,))
             return int(row["last_viewed_profile_id"]) if row and row["last_viewed_profile_id"] else None
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def set_last_viewed_profile_id(self, user_id: int, profile_id: Optional[int]) -> None:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> None:
             self._exec(conn, "UPDATE users SET last_viewed_profile_id = ? WHERE user_id = ?", (profile_id, user_id))
             conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        self._run_with_conn(_op)
+ 
     # --- Фильтр по городу и избранное ---
-
+ 
     def get_user_filter_city(self, user_id: int) -> Optional[str]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> Optional[str]:
             row = self._fetchone(conn, "SELECT filter_city FROM users WHERE user_id = ?", (user_id,))
             val = (row["filter_city"] or "").strip() if row else ""
             return val or None
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def set_user_filter_city(self, user_id: int, city: Optional[str]) -> None:
         now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
         clean = (city or "").strip() or None
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        def _op(conn) -> None:
             self._ensure_user_exists_in_tx(conn, user_id, 0, now)
             self._exec(conn, "UPDATE users SET filter_city = ? WHERE user_id = ?", (clean, user_id))
             conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        self._run_with_conn(_op, tx=True)
+ 
     def get_cities_with_counts(self) -> list[dict]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> list[dict]:
             rows = self._fetchall(
                 conn,
                 """SELECT TRIM(city) AS city, COUNT(*) AS cnt
@@ -719,18 +782,13 @@ class Database:
                    ORDER BY cnt DESC, city ASC""",
             )
             return [{"city": str(r["city"]), "cnt": int(r["cnt"])} for r in rows]
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def toggle_favorite(self, user_id: int, profile_id: int) -> bool:
-        """Возвращает True, если анкета добавлена в избранное, и False, если удалена."""
         now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        def _op(conn) -> bool:
             self._ensure_user_exists_in_tx(conn, user_id, 0, now)
             existing = self._fetchone(
                 conn,
@@ -745,7 +803,7 @@ class Database:
                 )
                 conn.commit()
                 return False
-
+ 
             if self.use_pg:
                 self._exec(
                     conn,
@@ -761,32 +819,22 @@ class Database:
                 )
             conn.commit()
             return True
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op, tx=True)
+ 
     def is_favorite(self, user_id: int, profile_id: int) -> bool:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> bool:
             row = self._fetchone(
                 conn,
                 "SELECT 1 AS ok FROM favorites WHERE user_id = ? AND profile_id = ?",
                 (user_id, profile_id),
             )
             return row is not None
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def get_user_favorites(self, user_id: int, limit: int = 50) -> list[dict]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> list[dict]:
             return self._fetchall(
                 conn,
                 """SELECT p.id, p.name, p.city, f.created_at
@@ -797,111 +845,26 @@ class Database:
                    LIMIT ?""",
                 (user_id, limit),
             )
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     # --- Пользователи, предзагрузка купивших и история смены ников ---
-
+ 
     def find_user_id_by_username(self, username: str) -> Optional[int]:
         clean = (username or "").strip().lstrip("@").lower()
         if not clean:
             return None
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        def _op(conn) -> Optional[int]:
             row = self._fetchone(
                 conn,
                 "SELECT user_id FROM users WHERE LOWER(username) = ? LIMIT 1",
                 (clean,),
             )
             return int(row["user_id"]) if row else None
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def add_pending_vip_username(
-        self,
-        username: str,
-        full_access: bool = True,
-        profile_id: Optional[int] = None,
-    ) -> None:
-        clean = (username or "").strip().lstrip("@").lower()
-        if not clean:
-            return
-        now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            if self.use_pg:
-                self._exec(
-                    conn,
-                    """INSERT INTO pending_vip_usernames (username, full_access, profile_ids, added_at)
-                       VALUES (?, 0, '', ?) ON CONFLICT (username) DO NOTHING""",
-                    (clean, now),
-                )
-                row = self._fetchone(
-                    conn,
-                    "SELECT full_access, profile_ids FROM pending_vip_usernames WHERE username = ? FOR UPDATE",
-                    (clean,),
-                )
-            else:
-                conn.execute("BEGIN IMMEDIATE")
-                self._exec(
-                    conn,
-                    "INSERT OR IGNORE INTO pending_vip_usernames (username, full_access, profile_ids, added_at) VALUES (?, 0, '', ?)",
-                    (clean, now),
-                )
-                row = self._fetchone(
-                    conn,
-                    "SELECT full_access, profile_ids FROM pending_vip_usernames WHERE username = ?",
-                    (clean,),
-                )
-
-            cur_full = int(row["full_access"]) if row else 0
-            cur_pids = {
-                int(x)
-                for x in (row["profile_ids"] or "").split(",")
-                if x.strip().isdigit()
-            } if row else set()
-            if full_access:
-                cur_full = 1
-            if profile_id is not None:
-                cur_pids.add(int(profile_id))
-
-            pids_str = ",".join(str(x) for x in sorted(cur_pids))
-            self._exec(
-                conn,
-                "UPDATE pending_vip_usernames SET full_access = ?, profile_ids = ?, added_at = ? WHERE username = ?",
-                (cur_full, pids_str, now, clean),
-            )
-            conn.commit()
-        except Exception:
-            close_bad = True
-            with contextlib_rollback(conn):
-                pass
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def get_pending_vip_list(self) -> list[dict]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            return self._fetchall(
-                conn,
-                "SELECT username, full_access, profile_ids, added_at FROM pending_vip_usernames ORDER BY added_at DESC",
-            )
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def _grant_contact_in_tx(self, conn, user_id: int, profile_id: int, now: str) -> None:
         if self.use_pg:
             self._exec(
@@ -917,16 +880,13 @@ class Database:
                 "INSERT OR REPLACE INTO profile_contacts_access (user_id, profile_id, granted_at) VALUES (?, ?, ?)",
                 (user_id, profile_id, now),
             )
-
+ 
     def upsert_user(self, user_id: int, username: Optional[str], first_name: Optional[str]) -> tuple[bool, bool]:
-        """Возвращает (is_new, profile_changed)."""
         now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
         clean_un = (username or "").strip().lstrip("@") or None
         clean_fn = (first_name or "").strip() or None
-
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        def _op(conn) -> tuple[bool, bool]:
             pending = None
             if clean_un:
                 pending = self._fetchone(
@@ -934,13 +894,13 @@ class Database:
                     "SELECT full_access, profile_ids FROM pending_vip_usernames WHERE username = ?",
                     (clean_un.lower(),),
                 )
-
+ 
             row = self._fetchone(
                 conn,
                 "SELECT username, first_name, has_access FROM users WHERE user_id = ?",
                 (user_id,),
             )
-
+ 
             profile_changed = False
             if row is None:
                 initial_access = 1 if (pending and int(pending["full_access"]) == 1) else 0
@@ -969,120 +929,56 @@ class Database:
                     (clean_un, clean_fn, new_access, now, user_id),
                 )
                 is_new = False
-
+ 
             if pending and clean_un:
                 for pid_str in (pending["profile_ids"] or "").split(","):
                     if pid_str.strip().isdigit():
                         self._grant_contact_in_tx(conn, user_id, int(pid_str.strip()), now)
                 self._exec(conn, "DELETE FROM pending_vip_usernames WHERE username = ?", (clean_un.lower(),))
-
+ 
             conn.commit()
             return is_new, profile_changed
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def register_prepaid_user(
-        self,
-        user_id: int,
-        username: Optional[str] = None,
-        first_name: Optional[str] = None,
-        full_access: bool = True,
-        profile_id: Optional[int] = None,
-    ) -> None:
-        now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-        clean_un = (username or "").strip().lstrip("@") or None
-        clean_fn = (first_name or "").strip() or None
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            row = self._fetchone(
-                conn,
-                "SELECT username, first_name, has_access FROM users WHERE user_id = ?",
-                (user_id,),
-            )
-            if row is None:
-                self._exec(
-                    conn,
-                    """INSERT INTO users (user_id, username, first_name, has_access, views_count, created_at, last_seen_at)
-                       VALUES (?, ?, ?, ?, 0, ?, ?)""",
-                    (user_id, clean_un, clean_fn, 1 if full_access else 0, now, now),
-                )
-            else:
-                final_un = clean_un or row["username"]
-                final_fn = clean_fn or row["first_name"]
-                final_acc = 1 if (full_access or int(row["has_access"] or 0) == 1) else 0
-                self._exec(
-                    conn,
-                    "UPDATE users SET username = ?, first_name = ?, has_access = ? WHERE user_id = ?",
-                    (final_un, final_fn, final_acc, user_id),
-                )
-            if profile_id is not None:
-                self._grant_contact_in_tx(conn, user_id, int(profile_id), now)
-            if clean_un:
-                self._exec(conn, "DELETE FROM pending_vip_usernames WHERE username = ?", (clean_un.lower(),))
-            conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op, tx=True)
+ 
     def get_user_info(self, user_id: int) -> Optional[dict]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> Optional[dict]:
             return self._fetchone(
                 conn,
                 "SELECT user_id, username, first_name, has_access, views_count, filter_city FROM users WHERE user_id = ?",
                 (user_id,),
             )
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def get_username_history(self, user_id: int, limit: int = 20) -> list[dict]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        return self._run_with_conn(_op)
+ 
+    def get_user_identity_history(self, user_id: int, limit: int = 50) -> list[dict]:
+        def _op(conn) -> list[dict]:
             return self._fetchall(
                 conn,
-                """SELECT old_username, new_username, old_name, new_name, changed_at
+                """SELECT new_username AS username, new_name AS first_name, changed_at
                    FROM username_history WHERE user_id = ? ORDER BY id DESC LIMIT ?""",
                 (user_id, limit),
             )
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def list_users(self, limit: int = 30) -> list[dict]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        return self._run_with_conn(_op)
+ 
+    def list_users_with_access(self, limit: int = 80) -> list[dict]:
+        def _op(conn) -> list[dict]:
             return self._fetchall(
                 conn,
-                """SELECT u.user_id, u.username, u.first_name, u.has_access, u.views_count,
-                          (SELECT COUNT(*) FROM profile_contacts_access pca WHERE pca.user_id = u.user_id) AS single_cnt
+                """SELECT u.user_id, u.username, u.first_name,
+                          (u.has_access = 1) AS has_full_access,
+                          u.views_count,
+                          (SELECT COUNT(*) FROM profile_contacts_access pca WHERE pca.user_id = u.user_id) AS single_contacts_count
                    FROM users u
                    ORDER BY u.last_seen_at DESC LIMIT ?""",
                 (limit,),
             )
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def get_broadcast_recipients(self, only_with_access: bool = True) -> list[int]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        return self._run_with_conn(_op)
+ 
+    def get_broadcast_recipient_ids(self, only_with_access: bool = True) -> list[int]:
+        def _op(conn) -> list[int]:
             if only_with_access:
                 rows = self._fetchall(
                     conn,
@@ -1093,64 +989,55 @@ class Database:
             else:
                 rows = self._fetchall(conn, "SELECT user_id FROM users")
             return [int(r["user_id"]) for r in rows]
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     # --- Доступы ---
-
+ 
     def has_full_access(self, user_id: int) -> bool:
         if self.is_any_admin(user_id):
             return True
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        def _op(conn) -> bool:
             row = self._fetchone(conn, "SELECT has_access FROM users WHERE user_id = ?", (user_id,))
             return bool(row and row["has_access"] == 1)
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def has_any_paid_access(self, user_id: int) -> bool:
-        if self.has_full_access(user_id):
+        if self.is_any_admin(user_id):
             return True
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        def _op(conn) -> bool:
             row = self._fetchone(
                 conn,
-                "SELECT 1 AS ok FROM profile_contacts_access WHERE user_id = ? LIMIT 1",
-                (user_id,),
+                """SELECT 1 AS ok FROM users WHERE user_id = ? AND has_access = 1
+                   UNION ALL
+                   SELECT 1 AS ok FROM profile_contacts_access WHERE user_id = ?
+                   LIMIT 1""",
+                (user_id, user_id),
             )
             return row is not None
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def can_view_contact(self, user_id: int, profile_id: int) -> bool:
-        if self.has_full_access(user_id):
+        if self.is_any_admin(user_id):
             return True
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        def _op(conn) -> bool:
             row = self._fetchone(
                 conn,
-                "SELECT 1 AS ok FROM profile_contacts_access WHERE user_id = ? AND profile_id = ?",
-                (user_id, profile_id),
+                """SELECT 1 AS ok FROM users WHERE user_id = ? AND has_access = 1
+                   UNION ALL
+                   SELECT 1 AS ok FROM profile_contacts_access WHERE user_id = ? AND profile_id = ?
+                   LIMIT 1""",
+                (user_id, user_id, profile_id),
             )
             return row is not None
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def _ensure_user_exists_in_tx(self, conn, user_id: int, has_access: int, now: str) -> None:
         if self.use_pg:
             self._exec(
@@ -1164,54 +1051,54 @@ class Database:
                 "INSERT OR IGNORE INTO users (user_id, has_access, created_at, last_seen_at) VALUES (?, ?, ?, ?)",
                 (user_id, has_access, now, now),
             )
-
+ 
     def set_full_access(self, user_id: int, granted: bool) -> None:
         now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
         val = 1 if granted else 0
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        def _op(conn) -> None:
             self._ensure_user_exists_in_tx(conn, user_id, val, now)
             self._exec(conn, "UPDATE users SET has_access = ? WHERE user_id = ?", (val, user_id))
             conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def grant_single_profile_contact(self, user_id: int, profile_id: int) -> None:
+ 
+        self._run_with_conn(_op, tx=True)
+ 
+    def grant_full_access(self, user_id: int, granted_by: Optional[int] = None) -> None:
+        self.set_full_access(user_id=user_id, granted=True)
+ 
+    def revoke_full_access(self, user_id: int) -> None:
+        self.set_full_access(user_id=user_id, granted=False)
+ 
+    def grant_profile_contact(self, user_id: int, profile_id: int, granted_by: Optional[int] = None) -> None:
         now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        def _op(conn) -> None:
             self._ensure_user_exists_in_tx(conn, user_id, 0, now)
             self._grant_contact_in_tx(conn, user_id, profile_id, now)
             conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def revoke_single_profile_contact(self, user_id: int, profile_id: int) -> None:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        self._run_with_conn(_op, tx=True)
+ 
+    def revoke_profile_contact(self, user_id: int, profile_id: int) -> None:
+        def _op(conn) -> None:
             self._exec(
                 conn,
                 "DELETE FROM profile_contacts_access WHERE user_id = ? AND profile_id = ?",
                 (user_id, profile_id),
             )
             conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    # --- Анкеты, навигация и аудит ---
-
+ 
+        self._run_with_conn(_op)
+ 
+    # --- Анкеты, навигация и быстрый контекст просмотра ---
+ 
+    def get_next_profile_id(self) -> int:
+        def _op(conn) -> int:
+            row = self._fetchone(conn, "SELECT COALESCE(MAX(id), 0) AS max_id FROM profiles")
+            return int(row["max_id"]) + 1 if row else 1
+ 
+        return self._run_with_conn(_op)
+ 
     def add_profile(
         self,
         profile_id: int,
@@ -1226,9 +1113,8 @@ class Database:
         clean_link = normalize_tg_link(tg_link)
         extracted_uid = tg_user_id if tg_user_id is not None else extract_tg_user_id_from_link(tg_link)
         adapted_bytes = self._adapt_bytes(photo_bytes)
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        def _op(conn) -> None:
             if self.use_pg:
                 self._exec(
                     conn,
@@ -1252,13 +1138,11 @@ class Database:
                     (profile_id, name.strip(), city.strip(), clean_link, extracted_uid, photo_file_id, adapted_bytes, now),
                 )
             conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
+ 
+        self._run_with_conn(_op)
+        self.invalidate_profile_meta_cache(profile_id)
         return profile_id
-
+ 
     def update_profile(
         self,
         profile_id: int,
@@ -1269,9 +1153,7 @@ class Database:
         tg_user_id: Optional[int] = None,
         photo_bytes: Optional[bytes] = None,
     ) -> None:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> None:
             if name is not None:
                 self._exec(conn, "UPDATE profiles SET name = ? WHERE id = ?", (name.strip(), profile_id))
             if city is not None:
@@ -1298,68 +1180,46 @@ class Database:
                     (self._adapt_bytes(photo_bytes), profile_id),
                 )
             conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        self._run_with_conn(_op, tx=True)
+        self.invalidate_profile_meta_cache(profile_id)
+ 
     def get_profile_photo_bytes(self, profile_id: int) -> Optional[bytes]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> Optional[bytes]:
             row = self._fetchone(conn, "SELECT photo_bytes FROM profiles WHERE id = ?", (profile_id,))
             if not row or row["photo_bytes"] is None:
                 return None
             return bytes(row["photo_bytes"])
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def delete_profile(self, profile_id: int) -> bool:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> bool:
             self._exec(conn, "DELETE FROM views_log WHERE profile_id = ?", (profile_id,))
             self._exec(conn, "DELETE FROM profile_contacts_access WHERE profile_id = ?", (profile_id,))
             self._exec(conn, "DELETE FROM favorites WHERE profile_id = ?", (profile_id,))
-            cur = self._exec(conn, "DELETE FROM profiles WHERE id = ?", (profile_id,))
-            conn.commit()
-            return cur.rowcount > 0
-        except Exception:
-            close_bad = True
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def get_profile_by_id(self, profile_id: int) -> Optional[dict]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
             return self._fetchone(
                 conn,
                 """SELECT id, name, city, tg_link, tg_user_id, photo_file_id,
                           (photo_bytes IS NOT NULL) AS has_photo_blob, created_at
                    FROM profiles WHERE id = ?""",
-                (profile_id,),
+                (pid,),
             )
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        row = self._run_with_conn(_op)
+        self._profile_meta_cache[pid] = (row, now + 30.0)
+        if len(self._profile_meta_cache) > 500:
+            self._profile_meta_cache.pop(next(iter(self._profile_meta_cache)), None)
+        return dict(row) if row else None
+ 
     def get_catalog_ids(self, city: Optional[str] = None) -> list[int]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            clean_city = (city or "").strip().lower()
+        clean_city = (city or "").strip().lower()
+        now = time.monotonic()
+        hit = self._catalog_ids_cache.get(clean_city)
+        if hit and hit[1] > now:
+            return list(hit[0])
+ 
+        def _op(conn) -> list[int]:
             if clean_city:
                 rows = self._fetchall(
                     conn,
@@ -1369,91 +1229,99 @@ class Database:
             else:
                 rows = self._fetchall(conn, "SELECT id FROM profiles ORDER BY id ASC")
             return [int(r["id"]) for r in rows]
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def get_profile_position(self, profile_id: int, city: Optional[str] = None) -> tuple[int, int]:
-        """Возвращает (позиция_1_based, всего_в_наборе) или (0, total)."""
-        ids = self.get_catalog_ids(city=city)
-        total = len(ids)
-        if not total or profile_id not in ids:
-            return 0, total
-        return ids.index(profile_id) + 1, total
-
-    def get_adjacent_profile(
+ 
+        ids = self._run_with_conn(_op)
+        self._catalog_ids_cache[clean_city] = (ids, now + 15.0)
+        return list(ids)
+ 
+    def record_profile_view_and_context(
         self,
-        current_id: Optional[int],
-        direction: str = "next",
-        city: Optional[str] = None,
-    ) -> Optional[dict]:
-        ids = self.get_catalog_ids(city=city)
-        if not ids:
-            return None
-        if current_id is None or current_id not in ids:
-            chosen_id = ids[0] if direction == "next" else ids[-1]
-        else:
-            idx = ids.index(current_id)
-            chosen_id = ids[(idx + 1) % len(ids)] if direction == "next" else ids[(idx - 1) % len(ids)]
-        return self.get_profile_by_id(chosen_id)
-
-    def list_profiles_compact(self, limit: int = 15, offset: int = 0) -> tuple[list[dict], int]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            total_row = self._fetchone(conn, "SELECT COUNT(*) AS c FROM profiles")
-            total = int(total_row["c"]) if total_row else 0
-            rows = self._fetchall(
+        user_id: int,
+        profile_id: int,
+        record_view: bool = True,
+    ) -> dict:
+        now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        is_adm = self.is_any_admin(user_id)
+ 
+        def _op(conn) -> dict:
+            if record_view:
+                self._exec(
+                    conn,
+                    "INSERT INTO views_log (user_id, profile_id, viewed_at) VALUES (?, ?, ?)",
+                    (user_id, profile_id, now),
+                )
+                self._exec(
+                    conn,
+                    """UPDATE users
+                       SET views_count = COALESCE(views_count, 0) + 1,
+                           last_seen_at = ?,
+                           last_viewed_profile_id = ?
+                       WHERE user_id = ?""",
+                    (now, profile_id, user_id),
+                )
+            else:
+                self._exec(
+                    conn,
+                    "UPDATE users SET last_viewed_profile_id = ? WHERE user_id = ?",
+                    (profile_id, user_id),
+                )
+ 
+            row = self._fetchone(
                 conn,
-                """SELECT p.id, p.name, p.city, p.tg_link, p.tg_user_id,
+                """SELECT
+                       COALESCE((SELECT has_access FROM users WHERE user_id = ?), 0) AS has_full,
+                       EXISTS(SELECT 1 FROM profile_contacts_access WHERE user_id = ? AND profile_id = ?) AS has_single,
+                       EXISTS(SELECT 1 FROM favorites WHERE user_id = ? AND profile_id = ?) AS is_fav,
+                       (SELECT COUNT(*) FROM views_log WHERE user_id = ? AND profile_id = ?) AS views_cnt""",
+                (user_id, user_id, profile_id, user_id, profile_id, user_id, profile_id),
+            )
+            conn.commit()
+            has_full = bool(is_adm or (row and int(row["has_full"] or 0) == 1))
+            has_single = bool(row and row["has_single"])
+            is_fav = bool(row and row["is_fav"])
+            views_cnt = max(1, int(row["views_cnt"] or 1)) if row else 1
+            return {
+                "views_count": views_cnt,
+                "can_view": bool(has_full or has_single),
+                "has_full": has_full,
+                "is_fav": is_fav,
+            }
+ 
+        return self._run_with_conn(_op, tx=True)
+ 
+    def list_profiles(self, limit: int = 200, offset: int = 0) -> list[dict]:
+        def _op(conn) -> list[dict]:
+            return self._fetchall(
+                conn,
+                """SELECT p.id, p.name, p.city, p.tg_link, p.tg_user_id, p.photo_file_id,
                           (p.photo_bytes IS NOT NULL) AS has_photo_blob,
-                          (SELECT COUNT(*) FROM views_log v WHERE v.profile_id = p.id) AS views_total
+                          (SELECT COUNT(*) FROM views_log v WHERE v.profile_id = p.id) AS views_count
                    FROM profiles p
                    ORDER BY p.id ASC
                    LIMIT ? OFFSET ?""",
                 (limit, offset),
             )
-            return rows, total
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def get_problematic_profiles(self, limit: int = 30) -> list[dict]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        return self._run_with_conn(_op)
+ 
+    def get_profiles_without_photo_blob(self) -> list[dict]:
+        def _op(conn) -> list[dict]:
             return self._fetchall(
                 conn,
-                """SELECT id, name, city, tg_link, tg_user_id,
-                          (photo_bytes IS NOT NULL) AS has_photo_blob
-                   FROM profiles
-                   WHERE photo_bytes IS NULL
-                      OR TRIM(COALESCE(tg_link, '')) = ''
-                      OR TRIM(COALESCE(tg_link, '')) IN ('https://t.me/', 'tg://user?id=')
-                   ORDER BY id ASC
-                   LIMIT ?""",
-                (limit,),
+                "SELECT id, photo_file_id FROM profiles WHERE photo_bytes IS NULL ORDER BY id ASC",
             )
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     # --- Журнал действий, просмотры, аналитика, бэкап и сброс ---
-
+ 
     def log_activity(self, user_id: int, action: str) -> None:
         clean_action = (action or "").strip()
         if not user_id or not clean_action:
             return
         now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        def _op(conn) -> None:
             self._exec(
                 conn,
                 "INSERT INTO activity_log (user_id, action, created_at) VALUES (?, ?, ?)",
@@ -1465,94 +1333,22 @@ class Database:
                 (now, user_id),
             )
             conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def get_user_activity(self, user_id: int, limit: int = 25) -> list[dict]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        self._run_with_conn(_op)
+ 
+    def get_user_activity_logs(self, user_id: int, limit: int = 40) -> list[dict]:
+        def _op(conn) -> list[dict]:
             return self._fetchall(
                 conn,
                 """SELECT id, user_id, action, created_at
                    FROM activity_log WHERE user_id = ? ORDER BY id DESC LIMIT ?""",
                 (user_id, limit),
             )
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def get_recent_activity(self, limit: int = 30) -> list[dict]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            return self._fetchall(
-                conn,
-                """SELECT a.id, a.user_id, u.username, u.first_name, a.action, a.created_at
-                   FROM activity_log a
-                   LEFT JOIN users u ON u.user_id = a.user_id
-                   ORDER BY a.id DESC LIMIT ?""",
-                (limit,),
-            )
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def log_view(self, user_id: int, profile_id: int) -> int:
-        now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            self._exec(
-                conn,
-                "INSERT INTO views_log (user_id, profile_id, viewed_at) VALUES (?, ?, ?)",
-                (user_id, profile_id, now),
-            )
-            self._exec(
-                conn,
-                "UPDATE users SET views_count = COALESCE(views_count, 0) + 1, last_seen_at = ? WHERE user_id = ?",
-                (now, user_id),
-            )
-            row = self._fetchone(
-                conn,
-                "SELECT COUNT(*) AS c FROM views_log WHERE user_id = ? AND profile_id = ?",
-                (user_id, profile_id),
-            )
-            conn.commit()
-            return int(row["c"]) if row else 1
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def get_user_profile_views_count(self, user_id: int, profile_id: int) -> int:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            row = self._fetchone(
-                conn,
-                "SELECT COUNT(*) AS c FROM views_log WHERE user_id = ? AND profile_id = ?",
-                (user_id, profile_id),
-            )
-            return int(row["c"]) if row else 0
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def get_profile_views_summary(self, profile_id: int) -> dict:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> dict:
             row = self._fetchone(
                 conn,
                 "SELECT COUNT(*) AS total_views, COUNT(DISTINCT user_id) AS unique_users FROM views_log WHERE profile_id = ?",
@@ -1562,19 +1358,12 @@ class Database:
                 "total_views": int(row["total_views"]) if row else 0,
                 "unique_users": int(row["unique_users"]) if row else 0,
             }
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def get_all_profiles_views_counts(self, limit: int = 20, offset: int = 0) -> tuple[list[dict], int]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            total_row = self._fetchone(conn, "SELECT COUNT(*) AS c FROM profiles")
-            total = int(total_row["c"]) if total_row else 0
-            rows = self._fetchall(
+ 
+        return self._run_with_conn(_op)
+ 
+    def get_profiles_views_report(self, limit: int = 15, offset: int = 0) -> list[dict]:
+        def _op(conn) -> list[dict]:
+            return self._fetchall(
                 conn,
                 """SELECT p.id, p.name, p.city,
                           COUNT(v.id) AS total_views,
@@ -1586,17 +1375,11 @@ class Database:
                    LIMIT ? OFFSET ?""",
                 (limit, offset),
             )
-            return rows, total
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def get_top_profiles(self, limit: int = 10) -> list[dict]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+        def _op(conn) -> list[dict]:
             return self._fetchall(
                 conn,
                 """SELECT p.id, p.name, p.city,
@@ -1609,16 +1392,11 @@ class Database:
                    LIMIT ?""",
                 (limit,),
             )
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def get_unviewed_profiles(self, limit: int = 25) -> list[dict]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        return self._run_with_conn(_op)
+ 
+    def get_unviewed_profiles(self, limit: int = 50) -> list[dict]:
+        def _op(conn) -> list[dict]:
             return self._fetchall(
                 conn,
                 """SELECT p.id, p.name, p.city
@@ -1629,102 +1407,59 @@ class Database:
                    LIMIT ?""",
                 (limit,),
             )
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def get_profile_viewers(self, profile_id: int, limit: int = 25) -> list[dict]:
-        conn = self._get_conn()
-        close_bad = False
-        try:
+ 
+        return self._run_with_conn(_op)
+ 
+    def get_profile_viewers_list(self, profile_id: int, limit: int = 30) -> list[dict]:
+        def _op(conn) -> list[dict]:
             return self._fetchall(
                 conn,
-                """SELECT v.user_id, u.username, u.first_name, COUNT(*) AS cnt
+                """SELECT v.user_id, u.username, u.first_name,
+                          COUNT(*) AS views_count,
+                          MAX(v.viewed_at) AS last_viewed_at
                    FROM views_log v
                    LEFT JOIN users u ON u.user_id = v.user_id
                    WHERE v.profile_id = ?
                    GROUP BY v.user_id, u.username, u.first_name
-                   ORDER BY cnt DESC
+                   ORDER BY views_count DESC
                    LIMIT ?""",
                 (profile_id, limit),
             )
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-    def get_activity_report(self, days: int = 1) -> dict:
-        since = (datetime.utcnow() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            r_act = self._fetchone(
-                conn, "SELECT COUNT(DISTINCT user_id) AS c FROM views_log WHERE viewed_at >= ?", (since,)
-            )
-            r_views = self._fetchone(conn, "SELECT COUNT(*) AS c FROM views_log WHERE viewed_at >= ?", (since,))
-            r_new = self._fetchone(conn, "SELECT COUNT(*) AS c FROM users WHERE created_at >= ?", (since,))
-            top_active = self._fetchall(
-                conn,
-                """SELECT v.user_id, u.username, u.first_name, COUNT(*) AS cnt
-                   FROM views_log v
-                   LEFT JOIN users u ON u.user_id = v.user_id
-                   WHERE v.viewed_at >= ?
-                   GROUP BY v.user_id, u.username, u.first_name
-                   ORDER BY cnt DESC LIMIT 7""",
-                (since,),
-            )
-            return {
-                "active_users": int(r_act["c"]) if r_act else 0,
-                "views_period": int(r_views["c"]) if r_views else 0,
-                "new_users": int(r_new["c"]) if r_new else 0,
-                "top_active": top_active,
-            }
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+ 
+        return self._run_with_conn(_op)
+ 
     def get_stats(self) -> dict:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            p = self._fetchone(conn, "SELECT COUNT(*) AS c FROM profiles")
-            pb = self._fetchone(conn, "SELECT COUNT(*) AS c FROM profiles WHERE photo_bytes IS NOT NULL")
-            u = self._fetchone(conn, "SELECT COUNT(*) AS c FROM users")
-            uf = self._fetchone(conn, "SELECT COUNT(*) AS c FROM users WHERE has_access = 1")
-            su = self._fetchone(conn, "SELECT COUNT(*) AS c FROM profile_contacts_access")
-            pv = self._fetchone(conn, "SELECT COUNT(*) AS c FROM pending_vip_usernames")
-            vt = self._fetchone(conn, "SELECT COUNT(*) AS c FROM views_log")
-            ut = self._fetchone(conn, "SELECT COUNT(*) AS c FROM user_topics")
-            al = self._fetchone(conn, "SELECT COUNT(*) AS c FROM activity_log")
-            fav = self._fetchone(conn, "SELECT COUNT(*) AS c FROM favorites")
-            return {
-                "profiles_total": int(p["c"]) if p else 0,
-                "profiles_with_photo_blob": int(pb["c"]) if pb else 0,
-                "users_total": int(u["c"]) if u else 0,
-                "users_full": int(uf["c"]) if uf else 0,
-                "single_unlocks": int(su["c"]) if su else 0,
-                "pending_vip": int(pv["c"]) if pv else 0,
-                "views_total": int(vt["c"]) if vt else 0,
-                "topics_total": int(ut["c"]) if ut else 0,
-                "actions_total": int(al["c"]) if al else 0,
-                "favorites_total": int(fav["c"]) if fav else 0,
-            }
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
+        since_24h = (datetime.utcnow() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+        since_7d = (datetime.utcnow() - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+        # до захвата соединения, чтобы не занимать второе из пула
+        active_admin_id = self.get_active_admin_id()
+ 
+        def _op(conn) -> dict:
+            row = self._fetchone(
+                conn,
+                """SELECT
+                       (SELECT COUNT(*) FROM profiles) AS profiles,
+                       (SELECT COUNT(*) FROM profiles WHERE photo_bytes IS NOT NULL) AS profiles_with_blob,
+                       (SELECT COUNT(*) FROM users) AS users,
+                       (SELECT COUNT(*) FROM users WHERE has_access = 1) AS full_access_users,
+                       (SELECT COUNT(*) FROM views_log) AS total_views,
+                       (SELECT COUNT(DISTINCT user_id) FROM views_log) AS unique_viewers,
+                       (SELECT COUNT(*) FROM views_log WHERE viewed_at >= ?) AS views_24h,
+                       (SELECT COUNT(*) FROM views_log WHERE viewed_at >= ?) AS views_7d""",
+                (since_24h, since_7d),
+            )
+            stats = {key: int(value or 0) for key, value in (row or {}).items()}
+            stats["active_admin_id"] = active_admin_id
+            stats["backup_admin_id"] = self.backup_admin_id
+            return stats
+ 
+        return self._run_with_conn(_op)
+ 
     def create_backup(self, backup_dir: str = "backups") -> str:
         os.makedirs(backup_dir, exist_ok=True)
         ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S_%f")
         dst = os.path.join(backup_dir, f"catalog_{ts}.db")
-
+ 
         if not self.use_pg:
             src_conn = self._get_conn()
             dst_conn = sqlite3.connect(dst)
@@ -1743,107 +1478,68 @@ class Database:
                 dst_conn.close()
                 self._put_conn(src_conn)
             return dst
-
-        pg_conn = self._get_conn()
-        lite_conn = sqlite3.connect(dst)
-        close_bad = False
-        try:
-            pg_conn.set_session(isolation_level="REPEATABLE READ", readonly=True)
-            lite_conn.executescript("""
-                CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, has_access INTEGER, views_count INTEGER, last_catalog_msg_id INTEGER, last_system_msg_id INTEGER, last_payment_msg_id INTEGER, last_viewed_profile_id INTEGER, filter_city TEXT, created_at TEXT, last_seen_at TEXT);
-                CREATE TABLE user_topics (user_id INTEGER PRIMARY KEY, forum_id INTEGER, thread_id INTEGER, created_at TEXT);
-                CREATE TABLE pending_vip_usernames (username TEXT PRIMARY KEY, full_access INTEGER, profile_ids TEXT, added_at TEXT);
-                CREATE TABLE profiles (id INTEGER PRIMARY KEY, name TEXT, city TEXT, tg_link TEXT, tg_user_id INTEGER, photo_file_id TEXT, photo_bytes BLOB, created_at TEXT);
-                CREATE TABLE profile_contacts_access (user_id INTEGER, profile_id INTEGER, granted_at TEXT, PRIMARY KEY (user_id, profile_id));
-                CREATE TABLE favorites (user_id INTEGER, profile_id INTEGER, created_at TEXT, PRIMARY KEY (user_id, profile_id));
-                CREATE TABLE views_log (id INTEGER PRIMARY KEY, user_id INTEGER, profile_id INTEGER, viewed_at TEXT);
-                CREATE TABLE activity_log (id INTEGER PRIMARY KEY, user_id INTEGER, action TEXT, created_at TEXT);
-                CREATE TABLE username_history (id INTEGER PRIMARY KEY, user_id INTEGER, old_username TEXT, new_username TEXT, old_name TEXT, new_name TEXT, changed_at TEXT);
-                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
-            """)
-            tables = [
-                "users",
-                "user_topics",
-                "pending_vip_usernames",
-                "profiles",
-                "profile_contacts_access",
-                "favorites",
-                "views_log",
-                "activity_log",
-                "username_history",
-                "settings",
-            ]
-            for tbl in tables:
-                rows = self._fetchall(pg_conn, f"SELECT * FROM {tbl}")
-                if rows:
-                    cols = list(rows[0].keys())
-                    placeholders = ", ".join(["?"] * len(cols))
-                    converted = [
-                        tuple(bytes(r[c]) if isinstance(r[c], memoryview) else r[c] for c in cols)
-                        for r in rows
-                    ]
-                    lite_conn.executemany(
-                        f"INSERT INTO {tbl} ({', '.join(cols)}) VALUES ({placeholders})",
-                        converted,
-                    )
-            lite_conn.commit()
-            check = lite_conn.execute("PRAGMA integrity_check").fetchone()
-            if not check or check[0] != "ok":
-                raise RuntimeError(f"SQLite backup integrity check failed: {check}")
-        except Exception:
-            close_bad = True
+ 
+        def _pg_backup(pg_conn) -> str:
+            lite_conn = sqlite3.connect(dst)
             try:
-                os.remove(dst)
-            except OSError:
-                pass
-            raise
-        finally:
-            lite_conn.close()
-            try:
-                pg_conn.set_session(isolation_level="READ COMMITTED", readonly=False)
+                pg_conn.set_session(isolation_level="REPEATABLE READ", readonly=True)
+                lite_conn.executescript("""
+                    CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, has_access INTEGER, views_count INTEGER, last_catalog_msg_id INTEGER, last_system_msg_id INTEGER, last_payment_msg_id INTEGER, last_viewed_profile_id INTEGER, filter_city TEXT, created_at TEXT, last_seen_at TEXT);
+                    CREATE TABLE user_topics (user_id INTEGER PRIMARY KEY, forum_id INTEGER, thread_id INTEGER, created_at TEXT);
+                    CREATE TABLE pending_vip_usernames (username TEXT PRIMARY KEY, full_access INTEGER, profile_ids TEXT, added_at TEXT);
+                    CREATE TABLE profiles (id INTEGER PRIMARY KEY, name TEXT, city TEXT, tg_link TEXT, tg_user_id INTEGER, photo_file_id TEXT, photo_bytes BLOB, created_at TEXT);
+                    CREATE TABLE profile_contacts_access (user_id INTEGER, profile_id INTEGER, granted_at TEXT, PRIMARY KEY (user_id, profile_id));
+                    CREATE TABLE favorites (user_id INTEGER, profile_id INTEGER, created_at TEXT, PRIMARY KEY (user_id, profile_id));
+                    CREATE TABLE views_log (id INTEGER PRIMARY KEY, user_id INTEGER, profile_id INTEGER, viewed_at TEXT);
+                    CREATE TABLE activity_log (id INTEGER PRIMARY KEY, user_id INTEGER, action TEXT, created_at TEXT);
+                    CREATE TABLE username_history (id INTEGER PRIMARY KEY, user_id INTEGER, old_username TEXT, new_username TEXT, old_name TEXT, new_name TEXT, changed_at TEXT);
+                    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+                """)
+                tables = [
+                    "users",
+                    "user_topics",
+                    "pending_vip_usernames",
+                    "profiles",
+                    "profile_contacts_access",
+                    "favorites",
+                    "views_log",
+                    "activity_log",
+                    "username_history",
+                    "settings",
+                ]
+                for tbl in tables:
+                    rows = self._fetchall(pg_conn, f"SELECT * FROM {tbl}")
+                    if rows:
+                        cols = list(rows[0].keys())
+                        placeholders = ", ".join(["?"] * len(cols))
+                        converted = [
+                            tuple(bytes(r[c]) if isinstance(r[c], memoryview) else r[c] for c in cols)
+                            for r in rows
+                        ]
+                        lite_conn.executemany(
+                            f"INSERT INTO {tbl} ({', '.join(cols)}) VALUES ({placeholders})",
+                            converted,
+                        )
+                lite_conn.commit()
+                check = lite_conn.execute("PRAGMA integrity_check").fetchone()
+                if not check or check[0] != "ok":
+                    raise RuntimeError(f"SQLite backup integrity check failed: {check}")
+                return dst
             except Exception:
-                close_bad = True
-            self._put_conn(pg_conn, close=close_bad)
-        return dst
-
-    def reset_all_data(self) -> None:
-        conn = self._get_conn()
-        close_bad = False
-        try:
-            for tbl in [
-                "favorites",
-                "activity_log",
-                "views_log",
-                "profile_contacts_access",
-                "username_history",
-                "pending_vip_usernames",
-                "user_topics",
-                "profiles",
-                "users",
-            ]:
-                self._exec(conn, f"DELETE FROM {tbl}")
-            self._exec(
-                conn,
-                "DELETE FROM settings WHERE key NOT IN ('active_admin_id', 'vip_channel_id', 'vip_channel_url', 'admin_forum_id')",
-            )
-            conn.commit()
-        except Exception:
-            close_bad = True
-            raise
-        finally:
-            self._put_conn(conn, close=close_bad)
-
-
-def contextlib_rollback(conn):
-    class _RollbackCtx:
-        def __enter__(self):
-            return None
-
-        def __exit__(self, exc_type, exc, tb):
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            return False
-
-    return _RollbackCtx()
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+                raise
+            finally:
+                lite_conn.close()
+                try:
+                    # set_session нельзя вызывать внутри транзакции: без rollback
+                    # соединение вернулось бы в пул в режиме readonly
+                    pg_conn.rollback()
+                    pg_conn.set_session(isolation_level="READ COMMITTED", readonly=False)
+                except Exception:
+                    pg_conn.close()
+ 
+        return self._run_with_conn(_pg_backup, tx=True)
+ 
